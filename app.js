@@ -3,6 +3,10 @@
 const CFG = window.QUIZ_CONFIG;
 // Novità mostrate una volta in home dopo l'aggiornamento: aggiungere qui una voce per ogni nuova versione.
 const NOVITA = {
+  "1.6.0": [
+    "🔁 Ripassa i miei errori: l'app ricorda le domande che hai sbagliato e te le ripropone finché non rispondi giusto 3 volte di fila.",
+    "🎙️ Spiega a voce: ora puoi registrarti direttamente nell'app e ricevere voto, trascrizione e intercalari.",
+  ],
   "1.5.2": ["🎙️ Quiz a voce: dopo ogni risposta, giusta o sbagliata, l'app legge la risposta esatta e la spiegazione."],
   "1.5.0": [
     "Si entra con il PIN personale: protegge i tuoi risultati, nessuno può usare il tuo nome.",
@@ -120,8 +124,8 @@ function stopVoice() { const f = voiceCleanup; voiceCleanup = null; f?.(); }
 function go(fn, ...args) { stopVoice(); S.stack.push([fn, args]); fn(...args); scrollTo(0, 0); }
 function back() { stopVoice(); stopTimer(); S.stack.pop(); const p = S.stack[S.stack.length - 1]; if (p) p[0](...p[1]); else home(); scrollTo(0, 0); }
 $("#btnBack").onclick = () => {
-  if (S.inProgress && !confirm("Vuoi interrompere? Le risposte date finora restano nelle statistiche.")) return;
-  S.inProgress = false; back();
+  if (S.inProgress && !confirm(S.leaveMsg || "Vuoi interrompere? Le risposte date finora restano nelle statistiche.")) return;
+  S.inProgress = false; S.leaveMsg = null; back();
 };
 
 /* ---------- login ---------- */
@@ -167,10 +171,9 @@ function home() {
   stopVoice(); stopTimer();
   if (S.reloadPending) return location.reload(); // nuova versione scaricata mentre era in corso un quiz
   if (!S.token && navigator.onLine) return pinGate(); // PIN obbligatorio (senza rete si continua e lo si chiede dopo)
-  S.stack = [[home, []]]; S.inProgress = false; setTitle("Quiz Master Trainer", false);
+  S.stack = [[home, []]]; S.inProgress = false; S.leaveMsg = null; setTitle("Quiz Master Trainer", false);
   const ts = topicStats();
   const answered = Object.keys(S.stats).filter((id) => S.questions.some((q) => q.id === id)).length;
-  const openErr = S.questions.filter((q) => S.stats[q.id]?.open).length;
   const tot = S.questions.length;
   const allAns = Object.values(ts).reduce((a, t) => a + t.answers, 0), allOk = Object.values(ts).reduce((a, t) => a + t.correct, 0);
   view.innerHTML = `
@@ -184,7 +187,7 @@ function home() {
   <div class="grid2">
     <button class="mode" data-m="train"><b>🎯 Allenamento</b><span>Scegli argomenti e livello, spiegazione dopo ogni risposta</span></button>
     <button class="mode" data-m="exam"><b>⏱️ Simulazione esame</b><span>${CFG.examQuestions} domande in ${CFG.examMinutes} minuti, si supera con 8/10</span></button>
-    <button class="mode" data-m="review"><b>🔁 Ripasso errori</b><span>${openErr ? openErr + " domande da recuperare" : "Nessun errore da ripassare"}</span></button>
+    ${S.token ? `<button class="mode" id="srev"><b>🔁 Ripassa i miei errori</b><span id="srevN">Le domande che hai sbagliato, finché non le impari</span></button>` : ""}
     <button class="mode" data-m="flash"><b>🃏 Flashcard</b><span>Domanda davanti, risposta e spiegazione dietro</span></button>
   </div>
   <h3>Andamento per argomento</h3>
@@ -203,14 +206,19 @@ function home() {
     <button class="btn secondary" id="fonti">📚 Fonti</button>
   </div>
   <button class="btn secondary block" id="adm" style="margin-top:10px">🔐 Area amministratore</button>
-  <p class="small muted" style="text-align:center;margin-top:16px">v${CFG.appVersion} · <a href="#" id="chpin" class="muted">Cambia PIN</a> · <a href="#" id="logout" class="muted">Esci</a></p>`;
-  view.querySelectorAll(".mode").forEach((b) => (b.onclick = () => ({ train: () => go(setup, "train"), exam: () => go(examIntro), review: () => go(startReview), flash: () => go(setup, "flash") }[b.dataset.m]())));
+  <p class="small muted" style="text-align:center;margin-top:16px">v${CFG.appVersion} · <a href="#" id="chpin" class="muted">Cambia PIN</a> · <a href="#" id="vpriv" class="muted">Rivedi avviso privacy</a> · <a href="#" id="logout" class="muted">Esci</a></p>`;
+  view.querySelectorAll(".mode[data-m]").forEach((b) => (b.onclick = () => ({ train: () => go(setup, "train"), exam: () => go(examIntro), flash: () => go(setup, "flash") }[b.dataset.m]())));
   $("#prop").onclick = () => go(proposeForm);
   if ($("#newsOk")) $("#newsOk").onclick = () => { S.updatedFrom = null; $("#news").remove(); };
   $("#fonti").onclick = () => go(fontiPage);
   $("#pods").onclick = () => go(podcastPage);
   $("#hist").onclick = () => go(historyPage);
   if ($("#res")) $("#res").onclick = () => go(resultsPage, "all");
+  if ($("#srev")) {
+    $("#srev").onclick = () => go(smartReviewPage);
+    reviewCounter($("#srevN"));
+  }
+  $("#vpriv").onclick = (e) => { e.preventDefault(); voicePrivacy(); };
   $("#adm").onclick = () => go(adminLogin);
   $("#chpin").onclick = (e) => { e.preventDefault(); changePin(); };
   $("#logout").onclick = (e) => { e.preventDefault(); if (confirm("Uscire? Le tue statistiche restano su questo dispositivo.")) { leaveHistory(); S.user = null; S.updatedFrom = null; store.del("user"); login(); } };
@@ -346,13 +354,19 @@ function parseScore(t) {
   const n = Math.round(+last.replace(",", ".") * 2) / 2;
   return n >= 1 && n <= 10 ? n : null;
 }
-function voiceTask(pool, topics) {
+// task: compito già estratto (ritorno dalla valutazione in-app), altrimenti se ne estrae uno nuovo.
+function voiceTask(pool, topics, task) {
   setTitle("Spiega a voce", true); document.onkeydown = null;
-  const task = makeVoiceTask(pool, topics), msg = voiceMessage(task);
+  task ||= makeVoiceTask(pool, topics);
+  const msg = voiceMessage(task);
+  const top = S.stack[S.stack.length - 1];
+  if (top?.[0] === voiceTask) top[1] = [pool, topics, task]; // tornando indietro si ritrova lo stesso compito
   view.innerHTML = `<div class="card">
     <div class="face-label">Il tuo compito</div>
     <div class="task">${esc(task.title)}</div>
-    <div class="grid2"><button class="btn" id="cp">📋 Copia messaggio</button><button class="btn secondary" id="again">🔄 Altro compito</button></div>
+    <div class="grid2"><button class="btn" id="cp">📋 Copia messaggio</button><button class="btn" id="recEval">🎙️ Registra e valuta qui</button></div>
+    <p class="small" id="recInfo"></p>
+    <button class="btn secondary block" id="again" style="margin-top:10px">🔄 Altro compito</button>
     <div id="fallback"></div>
     <p class="small muted" style="margin-top:14px">Incolla il messaggio in Claude, Gemini o ChatGPT, avvia la modalità vocale e spiega. Quando hai finito di' 'ho finito'.</p>
     <div class="row">${[["https://claude.ai/new", "Claude"], ["https://gemini.google.com/app", "Gemini"], ["https://chatgpt.com", "ChatGPT"]].map(([u, n]) => `<a class="btn ghost" href="${u}" target="_blank" rel="noopener">${n} ↗</a>`).join("")}</div>
@@ -395,6 +409,266 @@ function voiceTask(pool, topics) {
     try { await navigator.clipboard.writeText(msg); toast("Messaggio copiato ✓"); } catch { showFallback(); }
   };
   $("#again").onclick = () => { voiceTask(pool, topics); scrollTo(0, 0); };
+  $("#recEval").onclick = async () => {
+    if (!S.token) {
+      $("#recInfo").innerHTML = `Accedi con il tuo PIN per la valutazione in-app. <a href="#" id="recLogin">Accedi</a>`;
+      $("#recLogin").onclick = async (e) => { e.preventDefault(); if (await requireToken()) $("#recEval").click(); };
+      return;
+    }
+    if (!store.get("voiceConsent", null) && !(await voicePrivacy())) return;
+    go(voiceEvalPage, task, { pool, topics });
+  };
+}
+
+/* ---------- spiega a voce: valutazione in-app (Gemini, tramite la funzione quiz-voice-eval) ---------- */
+const EVAL_KINDS = {
+  breve: { label: "⚡ Risposta breve", sec: 60, desc: "Max 1 minuto: conta anche la sintesi, vai dritto al punto." },
+  completa: { label: "📚 Spiegazione completa", sec: 300, desc: "Max 5 minuti: completezza, ordine logico e chiarezza." },
+};
+const EVAL_MIN_SEC = 5;
+const EVAL_ERRORS = {
+  limite_giornaliero: "Hai usato le 10 valutazioni di oggi. Riprova domani o usa il messaggio da copiare.",
+  quota_gemini_esaurita: "Il servizio gratuito è momentaneamente esaurito. Riprova più tardi o usa il messaggio da copiare.",
+  sessione_non_valida: "Sessione scaduta: accedi di nuovo con il PIN.",
+  cambia_pin_prima: ERRORS.cambia_pin_prima,
+  audio_troppo_grande: "Registrazione non valida, riprova.",
+  audio_troppo_lungo: "Registrazione non valida, riprova.",
+  formato_audio_non_supportato: "Registrazione non valida, riprova.",
+};
+// Avviso privacy: al primo uso e da "Rivedi avviso privacy". Risolve true con "Accetto".
+function voicePrivacy() {
+  return new Promise((res) => dialog(`<h2>Valutazione vocale</h2>
+    <p>Per valutare la tua spiegazione, la registrazione viene inviata a Google Gemini nella versione gratuita.</p>
+    <p>Google potrebbe usare l'audio per migliorare i propri servizi, quindi non dire dati personali durante la registrazione.</p>
+    <p class="small muted">Puoi sempre usare in alternativa il metodo del messaggio da copiare.</p>`,
+    () => { store.set("voiceConsent", Date.now()); res(true); },
+    { ok: "Accetto", cancel: "Non ora", onCancel: () => { store.del("voiceConsent"); res(false); } }));
+}
+function voiceEvalPage(task, ctx) {
+  setTitle("Spiega a voce", true); document.onkeydown = null;
+  view.innerHTML = `<div class="card">
+    <div class="face-label">Il tuo compito</div>
+    <div class="task">${esc(task.title)}</div>
+    <h3>Tipo di prova</h3>
+    <div class="tmodes" id="ek">${Object.entries(EVAL_KINDS).map(([k, v]) => `<button class="chip ekind" data-k="${k}">${v.label}<span class="small">${esc(v.desc)}</span></button>`).join("")}</div>
+    <p class="small muted" id="eused" style="margin-top:12px">Valutazioni usate oggi: …</p>
+  </div>`;
+  $("#ek").onclick = (e) => { const b = e.target.closest(".chip"); if (b) go(voiceRecord, task, b.dataset.k, ctx); };
+  userRpc("quiz_voice_list").then((r) => {
+    if ($("#eused")) $("#eused").textContent = `Valutazioni usate oggi: ${r.used_today}/${r.daily_limit}`;
+  }).catch(() => { if ($("#eused")) $("#eused").textContent = ""; });
+}
+
+// Registratore: audio/mp4 con MediaRecorder se supportato, altrimenti PCM 16 kHz mono convertito in WAV (niente webm).
+async function startRecorder(onLevel) {
+  const stream = await navigator.mediaDevices.getUserMedia({ audio: { channelCount: 1, echoCancellation: true, noiseSuppression: true } });
+  const ctx = new (window.AudioContext || window.webkitAudioContext)();
+  const src = ctx.createMediaStreamSource(stream), an = ctx.createAnalyser();
+  an.fftSize = 512; src.connect(an);
+  const buf = new Uint8Array(an.fftSize);
+  let raf = 0, closed = false;
+  const meter = () => { an.getByteTimeDomainData(buf); let m = 0; for (const v of buf) m = Math.max(m, Math.abs(v - 128)); onLevel(Math.min(1, m / 64)); raf = requestAnimationFrame(meter); };
+  meter();
+  let mr = null, proc = null; const chunks = [], pcm = [];
+  if (window.MediaRecorder && MediaRecorder.isTypeSupported?.("audio/mp4")) {
+    mr = new MediaRecorder(stream, { mimeType: "audio/mp4" });
+    mr.ondataavailable = (e) => { if (e.data.size) chunks.push(e.data); };
+    mr.start(1000);
+  } else {
+    proc = ctx.createScriptProcessor(4096, 1, 1);
+    proc.onaudioprocess = (e) => pcm.push(new Float32Array(e.inputBuffer.getChannelData(0)));
+    src.connect(proc); proc.connect(ctx.destination); // l'uscita resta muta: serve solo a far girare il nodo
+  }
+  const close = () => {
+    if (closed) return; closed = true;
+    cancelAnimationFrame(raf); stream.getTracks().forEach((t) => t.stop());
+    try { proc?.disconnect(); } catch {}
+    ctx.close().catch(() => {});
+  };
+  return {
+    stop: () => new Promise((res) => {
+      if (mr) { mr.onstop = () => { close(); res(new Blob(chunks, { type: "audio/mp4" })); }; mr.stop(); }
+      else { const rate = ctx.sampleRate; close(); res(wavBlob(pcm, rate)); }
+    }),
+    cancel: () => { if (mr && mr.state !== "inactive") { mr.onstop = null; try { mr.stop(); } catch {} } close(); },
+  };
+}
+function wavBlob(chunks, rate) {
+  const len = chunks.reduce((n, c) => n + c.length, 0), ratio = rate / 16000, n = Math.floor(len / ratio);
+  const all = new Float32Array(len); let o = 0;
+  for (const c of chunks) { all.set(c, o); o += c.length; }
+  const dv = new DataView(new ArrayBuffer(44 + n * 2));
+  const str = (p, s) => [...s].forEach((ch, i) => dv.setUint8(p + i, ch.charCodeAt(0)));
+  str(0, "RIFF"); dv.setUint32(4, 36 + n * 2, true); str(8, "WAVE"); str(12, "fmt ");
+  dv.setUint32(16, 16, true); dv.setUint16(20, 1, true); dv.setUint16(22, 1, true); dv.setUint32(24, 16000, true);
+  dv.setUint32(28, 32000, true); dv.setUint16(32, 2, true); dv.setUint16(34, 16, true); str(36, "data"); dv.setUint32(40, n * 2, true);
+  for (let i = 0; i < n; i++) { // ricampionamento a 16 kHz con media dei campioni
+    const a = Math.floor(i * ratio), b = Math.min(len, Math.floor((i + 1) * ratio));
+    let s = 0; for (let j = a; j < b; j++) s += all[j];
+    const v = Math.max(-1, Math.min(1, b > a ? s / (b - a) : all[Math.min(a, len - 1)]));
+    dv.setInt16(44 + i * 2, v < 0 ? v * 0x8000 : v * 0x7fff, true);
+  }
+  return new Blob([dv], { type: "audio/wav" });
+}
+async function sendVoiceEval(task, kind, clip) {
+  const fd = new FormData();
+  fd.append("token", S.token || ""); fd.append("kind", kind);
+  if (task.questionId) fd.append("question_id", task.questionId);
+  fd.append("topic", task.topic || ""); fd.append("task", task.title.slice(0, 2000));
+  if (task.points?.length) fd.append("points", task.points.map((q) => `- ${q.explanation.trim()} (fonte: ${q.source})`).join("\n").slice(0, 4000));
+  fd.append("duration", String(clip.sec));
+  fd.append("audio", clip.blob, clip.blob.type === "audio/wav" ? "spiegazione.wav" : "spiegazione.m4a");
+  const r = await fetch(`${CFG.supabaseUrl}/functions/v1/quiz-voice-eval`, {
+    method: "POST", headers: { apikey: CFG.supabaseKey, Authorization: `Bearer ${CFG.supabaseKey}` }, body: fd,
+  });
+  let data = null; try { data = await r.json(); } catch {}
+  if (!r.ok || !data || data.error) throw new Error((data && data.error) || "errore_server");
+  return data;
+}
+const fmtClock = (s) => `${Math.floor(s / 60)}:${String(Math.floor(s % 60)).padStart(2, "0")}`;
+function voiceRecord(task, kind, ctx) {
+  const K = EVAL_KINDS[kind];
+  setTitle(K.label.replace(/^\S+ /, ""), true); document.onkeydown = null;
+  let rec = null, clip = null, alive = true, timer = null;
+  const busy = (msg) => { S.inProgress = !!msg; S.leaveMsg = msg || null; };
+  const dropClip = () => { if (clip?.url) URL.revokeObjectURL(clip.url); clip = null; };
+  voiceCleanup = () => { alive = false; clearInterval(timer); rec?.cancel(); rec = null; dropClip(); busy(null); };
+  const taskBox = `<div class="face-label">Il tuo compito · ${esc(K.label)}</div><div class="task">${esc(task.title)}</div>`;
+
+  function ready(note = "") {
+    busy(null);
+    view.innerHTML = `<div class="card">${taskBox}
+      <p class="small muted">Hai al massimo <b>${fmtClock(K.sec)}</b>. ${esc(K.desc)}</p>
+      ${note ? `<p class="vnote">${esc(note)}</p>` : ""}
+      <button class="btn block big-btn" id="rgo" style="margin-top:12px">● Registra</button></div>`;
+    $("#rgo").onclick = start;
+  }
+  async function start() {
+    $("#rgo").disabled = true;
+    let r;
+    try { r = await startRecorder((lv) => { const el = $("#rlv"); if (el) el.style.width = Math.round(lv * 100) + "%"; }); }
+    catch (e) {
+      if (!alive) return;
+      return ready(/NotAllowed|Permission|Security/i.test(e?.name || e?.message)
+        ? "Microfono bloccato. Consentilo: tocca il lucchetto accanto all'indirizzo (oppure Impostazioni del browser → Impostazioni sito → Microfono), scegli Consenti e riprova."
+        : "Non riesco ad accedere al microfono su questo dispositivo.");
+    }
+    if (!alive) return r.cancel();
+    rec = r; busy("Interrompere la registrazione? Verrà persa.");
+    const t0 = Date.now();
+    view.innerHTML = `<div class="card">${taskBox}
+      <div class="countdown" id="rcd">${fmtClock(K.sec)}</div>
+      <div class="bar neutral level"><i id="rlv" style="width:0%"></i></div>
+      <button class="btn block big-btn" id="rstop" style="margin-top:16px">■ Ho finito</button></div>`;
+    const finish = async (timeUp) => {
+      clearInterval(timer); if (!rec) return;
+      const r2 = rec; rec = null;
+      const sec = Math.min(K.sec, Math.round((Date.now() - t0) / 1000));
+      const blob = await r2.stop();
+      if (!alive) return;
+      if (timeUp) toast("Tempo scaduto");
+      clip = { blob, sec, url: URL.createObjectURL(blob) };
+      recorded();
+    };
+    timer = setInterval(() => {
+      const left = Math.max(0, K.sec - (Date.now() - t0) / 1000), el = $("#rcd");
+      if (el) { el.textContent = fmtClock(Math.ceil(left)); el.classList.toggle("low", left <= 10); }
+      if (!left) finish(true);
+    }, 250);
+    $("#rstop").onclick = () => finish(false);
+  }
+  function recorded() {
+    busy(null);
+    const short = clip.sec < EVAL_MIN_SEC;
+    view.innerHTML = `<div class="card">${taskBox}
+      <p>Registrazione di <b>${fmtClock(clip.sec)}</b>.</p>
+      ${short ? `<p class="vnote">Registrazione troppo breve: rifalla (almeno ${EVAL_MIN_SEC} secondi).</p>` : ""}
+      <audio controls src="${clip.url}" style="width:100%;margin:8px 0"></audio>
+      <div class="grid2"><button class="btn secondary" id="rredo">↺ Rifai</button><button class="btn" id="rsend" ${short ? "disabled" : ""}>Invia per la valutazione</button></div>
+      <p class="small muted" style="margin-top:8px">Rifare non consuma valutazioni.</p></div>`;
+    $("#rredo").onclick = () => { dropClip(); ready(); };
+    $("#rsend").onclick = send;
+  }
+  async function send() {
+    busy("La valutazione è in corso: se esci ora, il risultato lo ritrovi poi nello Storico spiegazioni. Uscire?");
+    view.innerHTML = `<div class="card empty"><div class="spinner"></div><p><b>Sto ascoltando la tua spiegazione…</b></p><p class="small">Può richiedere da 10 a 40 secondi.</p></div>`;
+    let r;
+    try { r = await sendVoiceEval(task, kind, clip); }
+    catch (e) {
+      if (!alive) return;
+      busy(null);
+      const code = String(e.message || ""), relog = /sessione_non_valida|cambia_pin_prima/.test(code);
+      if (relog) setToken(null);
+      const msg = EVAL_ERRORS[code] || "Valutazione non riuscita. La registrazione è ancora qui: puoi riprovare.";
+      const invalid = /^audio_|formato_audio/.test(code), limit = code === "limite_giornaliero";
+      view.innerHTML = `<div class="card">${taskBox}<p class="vnote">${esc(msg)}</p>
+        <audio controls src="${clip.url}" style="width:100%;margin:8px 0"></audio>
+        <div class="grid2"><button class="btn secondary" id="rredo">↺ Rifai</button>
+        ${limit || invalid ? "" : `<button class="btn" id="rretry">${relog ? "Accedi e riprova" : "Riprova l'invio"}</button>`}</div></div>`;
+      $("#rredo").onclick = () => { dropClip(); ready(); };
+      if ($("#rretry")) $("#rretry").onclick = async () => { if (relog && !(await requireToken())) return; send(); };
+      return;
+    }
+    if (!alive) return;
+    busy(null);
+    renderVoiceEval({ ...r, kind, duration_sec: clip.sec }, {
+      retry: () => back(),
+      other: () => voiceAnotherTask(ctx),
+      close: () => { S.stack.pop(); back(); }, // torna al compito
+    });
+  }
+  ready();
+}
+// Nuovo compito con gli stessi filtri: si torna alla schermata del compito (se c'è) estraendone un altro.
+function voiceAnotherTask(ctx) {
+  stopVoice();
+  const i = S.stack.map((x) => x[0]).lastIndexOf(voiceTask);
+  if (i < 0) return go(voiceTask, ctx.pool, ctx.topics);
+  S.stack.length = i + 1; S.stack[i][1] = [ctx.pool, ctx.topics];
+  voiceTask(ctx.pool, ctx.topics); scrollTo(0, 0);
+}
+// Trascrizione: [[intercalare]] in rosso grassetto, [pausa] in grigio. Se Gemini non ha segnato gli intercalari
+// con le doppie parentesi, si evidenziano le parole del suo elenco intercalari (parole intere, anche accentate).
+function fmtTranscript(t, words = []) {
+  let h = esc(t);
+  if (/\[\[.+?\]\]/.test(h)) h = h.replace(/\[\[(.+?)\]\]/g, '<b class="filler">$1</b>');
+  else if (words.length) {
+    const alt = words.map((w) => esc(w).replace(/[.*+?^${}()|[\]\\]/g, "\\$&")).sort((a, b) => b.length - a.length).join("|");
+    h = h.replace(new RegExp(`(?<![\\p{L}\\p{N}])(${alt})(?![\\p{L}\\p{N}])`, "giu"), '<b class="filler">$1</b>');
+  }
+  return h.replace(/\[pausa\]/gi, '<span class="pause">[pausa]</span>');
+}
+// Unifica la risposta della funzione e le voci di quiz_voice_list.
+function normEval(x) {
+  const r = { ...(x.result || {}), ...x };
+  let fillers = r.fillers && typeof r.fillers === "object" && !Array.isArray(r.fillers) ? r.fillers : null;
+  if (!fillers) { fillers = {}; (r.intercalari || []).forEach((f) => { if (f?.parola) fillers[String(f.parola).toLowerCase()] = +f.volte || 0; }); }
+  const list = (a) => (Array.isArray(a) ? a.filter(Boolean) : []);
+  return {
+    score: r.score ?? r.voto, kind: r.kind, giudizio: r.giudizio || "", transcript: r.transcript || r.trascrizione || "",
+    fillers: Object.entries(fillers).filter(([, n]) => n > 0).sort((a, b) => b[1] - a[1]),
+    forti: list(r.punti_forti), migliorare: list(r.da_migliorare), mancanti: list(r.punti_mancanti), errori: list(r.errori_tecnici),
+    sintesi: r.sintesi || "", duration: +r.duration_sec || 0,
+  };
+}
+function renderVoiceEval(x, { retry, other, close }) {
+  setTitle("Valutazione", true); document.onkeydown = null;
+  const e = normEval(x), tot = e.fillers.reduce((a, [, n]) => a + n, 0);
+  const cls = e.score >= 8 ? "pass" : e.score >= 6 ? "mid" : "fail";
+  const ul = (title, a) => (a.length ? `<h3>${title}</h3><ul class="eval-list">${a.map((t) => `<li>${esc(t)}</li>`).join("")}</ul>` : "");
+  view.innerHTML = `<div class="card" style="text-align:center">
+      <div class="small muted">${e.kind === "breve" ? EVAL_KINDS.breve.label : EVAL_KINDS.completa.label}${e.duration ? " · " + fmtClock(e.duration) : ""}</div>
+      <div class="big ${cls}">${fmtScore(e.score)}/10</div>
+      ${e.giudizio ? `<p>${esc(e.giudizio)}</p>` : ""}</div>
+    <div class="card"><h3 style="margin-top:0">Intercalari: ${tot}</h3>
+      ${tot ? `<div class="chips">${e.fillers.map(([w, n]) => `<span class="tag filler-tag">${esc(w)} ×${n}</span>`).join("")}</div>` : `<p class="small muted">Nessun intercalare: ottimo!</p>`}</div>
+    <div class="card">${ul("Punti forti", e.forti)}${ul("Da migliorare", e.migliorare)}${ul("Punti mancanti", e.mancanti)}${ul("Errori tecnici", e.errori)}
+      ${e.kind === "breve" && e.sintesi ? `<h3>Sintesi</h3><p>${esc(e.sintesi)}</p>` : ""}</div>
+    <details class="card hist" open><summary><b>Trascrizione</b></summary><div class="transcript">${fmtTranscript(e.transcript, e.fillers.map(([w]) => w)) ||'<span class="muted">(vuota)</span>'}</div></details>
+    <div class="grid2"><button class="btn secondary" id="erty">↺ Riprova la stessa domanda</button><button class="btn secondary" id="eoth">🔄 Altra domanda</button></div>
+    <button class="btn block" id="ecls" style="margin-top:10px">Chiudi</button>`;
+  $("#erty").onclick = retry; $("#eoth").onclick = other; $("#ecls").onclick = close;
+  scrollTo(0, 0);
 }
 
 /* ---------- motore domande ---------- */
@@ -402,7 +676,6 @@ function record(q, ok, mode) {
   const s = (S.stats[q.id] ||= { seen: 0, correct: 0, streak: 0, open: false });
   s.seen++; if (ok) { s.correct++; s.streak++; } else { s.streak = 0; s.open = true; }
   if (s.open && s.streak >= 2) s.open = false;
-  if (mode === "review" && ok && s.streak >= 2) s.open = false;
   saveStats();
 }
 function shuffledView(q) {
@@ -415,7 +688,7 @@ function qHeader(q) {
 function runQuiz(st) {
   st.i ??= 0; st.ok ??= 0; st.answers ??= [];
   const exam = st.mode === "exam";
-  setTitle(exam ? "Simulazione esame" : st.mode === "review" ? "Ripasso errori" : "Allenamento", true);
+  setTitle(exam ? "Simulazione esame" : st.review ? "Ripassa i miei errori" : "Allenamento", true);
   S.inProgress = true;
   if (st.i >= st.list.length) return exam ? examResult(st) : endQuiz(st);
   const q = st.list[st.i]; const v = (st.cur ||= shuffledView(q));
@@ -425,6 +698,7 @@ function runQuiz(st) {
   <div class="card">
     ${qHeader(q)}
     <div class="question">${esc(q.question)}</div>
+    ${reviewLine(st, q)}
     <div class="opts">${v.options.map((o, i) => `<button class="opt" data-i="${i}"><span class="k">${KEYS[i]}</span><span>${esc(o)}</span></button>`).join("")}</div>
     <div id="fb"></div>
   </div>
@@ -455,19 +729,22 @@ function runQuiz(st) {
 function endQuiz(st) {
   stopVoice(); S.inProgress = false; document.onkeydown = null;
   const n = st.answers.length, pct = Math.round((st.ok / n) * 100); // interrotto con "stop": contano le domande affrontate
-  setTitle(st.mode === "quiz_voce" ? "Quiz a voce" : st.mode === "review" ? "Ripasso errori" : "Allenamento", true);
+  setTitle(st.review ? "Ripassa i miei errori" : st.mode === "quiz_voce" ? "Quiz a voce" : "Allenamento", true);
+  // imparate: erano a 2 giuste di fila e in questo ripasso sono arrivate a 3
+  const learned = st.review ? st.answers.filter((a) => a.ok && (st.review[a.q.id]?.streak ?? 0) >= 2).length : 0;
   view.innerHTML = `<div class="card" style="text-align:center"><h2>${st.stopped ? "Quiz interrotto" : "Fine sessione"}</h2><div class="big ${pct >= 80 ? "pass" : pct >= 60 ? "" : "fail"}">${pct}%</div><p>${st.ok} risposte giuste su ${n}${st.stopped ? ` (${n} di ${st.list.length} domande affrontate)` : ""}</p>
+  ${st.review ? `<p><b>Imparate in questo ripasso: ${learned}</b></p>` : ""}
   <p class="small muted" id="saveNote"></p></div>
   ${wrongList(st)}
   <div class="grid2"><button class="btn secondary" id="h">Torna alla home</button><button class="btn" id="again">Nuova sessione</button></div>`;
   $("#h").onclick = home; $("#again").onclick = () => { S.stack.pop(); const p = S.stack[S.stack.length - 1]; p ? p[0](...p[1]) : home(); };
-  saveResult(st);
+  statsUpdate(st); saveResult(st);
 }
 /* ---------- risultati salvati (solo con l'accesso allo storico) ---------- */
 const RESULT_MODES = { train: "quiz", exam: "simulazione", quiz_voce: "quiz_voce", simulazione_voce: "simulazione_voce" };
 async function saveResult(st) {
   const mode = RESULT_MODES[st.mode], n = st.answers.length;
-  if (!mode || !n || st.saved) return; // ripasso e flashcard non si salvano
+  if (!mode || !n || st.saved) return;
   const note = (html) => { const el = $("#saveNote"); if (el) el.innerHTML = html; };
   if (!S.token) {
     note(`Accedi con il tuo PIN per salvare i risultati nello storico. <a href="#" id="saveLogin">Accedi e salva</a>`);
@@ -528,7 +805,7 @@ function tick(st) {
   const draw = () => {
     const left = Math.max(0, st.end - Date.now()); const m = Math.floor(left / 60000), s = Math.floor((left % 60000) / 1000);
     const el = $("#tm"); if (el) { el.textContent = `⏱ ${m}:${String(s).padStart(2, "0")}`; el.classList.toggle("low", left < 120000); }
-    if (!left) { clearInterval(timerH); toast("Tempo scaduto!"); st.list.slice(st.i).forEach((q) => st.answers.push({ q, chosen: null, ok: false })); st.i = st.list.length; examResult(st); }
+    if (!left) { clearInterval(timerH); toast("Tempo scaduto!"); st.list.slice(st.i).forEach((q) => st.answers.push({ q, chosen: null, ok: false, timeout: true })); st.i = st.list.length; examResult(st); }
   };
   draw(); timerH = setInterval(draw, 1000);
 }
@@ -546,14 +823,54 @@ function examResult(st) {
     ${wrongList(st)}
     <div class="grid2"><button class="btn secondary" id="h">Torna alla home</button><button class="btn" id="again">Nuova simulazione</button></div>`;
   $("#h").onclick = home; $("#again").onclick = () => { S.stack = [[home, []]]; go(examIntro); };
-  saveResult(st);
+  statsUpdate(st); saveResult(st);
 }
 
-/* ---------- ripasso errori ---------- */
-function startReview() {
-  const list = shuffle(S.questions.filter((q) => S.stats[q.id]?.open));
-  if (!list.length) { setTitle("Ripasso errori", true); view.innerHTML = `<div class="card empty">🎉 Nessun errore da ripassare.<br>Una domanda sbagliata esce dal ripasso dopo 2 risposte giuste di fila.</div>`; return; }
-  runQuiz({ list, mode: "review" });
+/* ---------- ripassa i miei errori (statistiche per domanda sul server) ---------- */
+// A fine sessione a punteggio: una voce per domanda affrontata (saltata = sbagliata). Solo da loggati, errori silenziosi.
+function statsUpdate(st) {
+  if (!S.token || st.statsSent || !st.answers?.length) return;
+  st.statsSent = true;
+  const seen = new Map();
+  st.answers.forEach((a) => { if (!a.timeout && !seen.has(a.q.id)) seen.set(a.q.id, a.ok); }); // a tempo scaduto: non affrontate
+  if (!seen.size) return;
+  S.statsPending = rpc("quiz_stats_update", { p_token: S.token, p_answers: [...seen].map(([id, ok]) => ({ id, ok })) }).catch(() => {});
+}
+const reviewLine = (st, q) => {
+  const x = st.review?.[q.id]; if (!x) return "";
+  return `<p class="small muted review-line">Sbagliata ${x.wrong} ${x.wrong === 1 ? "volta" : "volte"} · giuste di fila ${x.streak}/3</p>`;
+};
+async function reviewCounter(el) {
+  if (!navigator.onLine) return;
+  try {
+    await S.statsPending;
+    const r = await rpc("quiz_review_list", { p_token: S.token, p_limit: 1 });
+    if (el.isConnected) el.textContent = `Da ripassare: ${r.pending} · Imparate: ${r.mastered}`;
+  } catch {}
+}
+async function smartReviewPage() {
+  setTitle("Ripassa i miei errori", true);
+  if (!navigator.onLine) { view.innerHTML = `<div class="card empty">📡 Il ripasso dei tuoi errori richiede la connessione.</div>`; return; }
+  view.innerHTML = `<div class="card empty">Caricamento…</div>`;
+  let r;
+  try { await S.statsPending; r = await userRpc("quiz_review_list", { p_limit: 20 }); }
+  catch (e) {
+    if (S.stack[S.stack.length - 1]?.[0] !== smartReviewPage) return;
+    if (e.message === CANCELLED) return back();
+    view.innerHTML = `<div class="card empty">${esc(e.message)}</div>`; return;
+  }
+  if (S.stack[S.stack.length - 1]?.[0] !== smartReviewPage) return;
+  const info = {}; (r.items || []).forEach((x) => (info[x.id] = x));
+  const list = shuffle(S.questions.filter((q) => info[q.id])); // solo le domande ancora attive
+  const counts = `<div class="grid2 stats"><div><div class="big">${r.pending}</div><div class="small muted">da ripassare</div></div>
+    <div><div class="big pass">${r.mastered}</div><div class="small muted">imparate</div></div></div>`;
+  if (!list.length) { view.innerHTML = `<div class="card">${counts}</div><div class="card empty">Nessuna domanda da ripassare: ottimo lavoro! 💪</div>`; return; }
+  view.innerHTML = `<div class="card">${counts}
+    <p class="small muted" style="margin-top:12px">Qui trovi le domande che hai sbagliato in quiz e simulazioni. Una domanda è imparata quando la indovini 3 volte di fila, in sessioni diverse; se la sbagli di nuovo torna in lista.</p>
+    <button class="btn block big-btn" id="sgo" style="margin-top:12px">📝 Inizia il ripasso (${list.length} domande)</button>
+    <button class="btn secondary block" id="svoice" style="margin-top:10px">🎙️ Ripasso a voce</button></div>`;
+  $("#sgo").onclick = () => go(runQuiz, { list, mode: "train", topic: "Ripasso errori", review: info });
+  $("#svoice").onclick = () => go(voiceQuizStart, { list, mode: "quiz_voce", topic: "Ripasso errori", review: info });
 }
 
 /* ---------- quiz a voce ---------- */
@@ -567,7 +884,18 @@ const VOICE_NUMS = [
 const VOICE_LETTERS = new Set(["a", "b", "bi", "c", "ci", "d", "di", "e", "f", "effe"]);
 const VOICE_STOPWORDS = new Set("della delle degli dello dalla dalle dagli sono come anche quando quale quali questo questa quello quella perche sempre molto nella nelle negli tutti tutte essere".split(" "));
 const VOICE_RATES = [["Lenta", 0.85], ["Normale", 1], ["Veloce", 1.2]];
-const voicePrefs = () => ({ rate: 1, readOpts: true, readExpl: true, ...store.get("voiceprefs", {}) });
+const voicePrefs = () => ({ rate: 1, readOpts: true, readExpl: true, voice: "", ...store.get("voiceprefs", {}) });
+// Voci italiane dalla più naturale: "Natural"/"Online" (Edge), poi "Google" (Chrome), per ultime quelle di sistema.
+const voiceRank = (v) => (/natural/i.test(v.name) ? 0 : /online/i.test(v.name) ? 1 : /google/i.test(v.name) ? 2 : 3);
+const itVoices = () => (hasTTS() ? speechSynthesis.getVoices() : []).filter((x) => /^it\b|^it[-_]/i.test(x.lang))
+  .sort((a, b) => voiceRank(a) - voiceRank(b));
+const voiceLabel = (v) => v.name.replace(/^(Microsoft|Google)\s+/i, "").replace(/\s*[-–]\s*Italian.*$/i, "")
+  .replace(/\s*Online\s*\(Natural\)/i, " (naturale)").trim() + (/^Google/i.test(v.name) ? " (Google)" : "");
+// Voce scelta nelle impostazioni (se c'è su questo dispositivo), altrimenti la migliore; offline solo voci locali.
+function pickVoice(P, localOnly) {
+  const all = itVoices(), ok = localOnly ? all.filter((x) => x.localService) : all;
+  return ok.find((x) => x.voiceURI === P.voice) || ok[0] || null;
+}
 const normVoice = (s) => String(s || "").toLowerCase().normalize("NFD").replace(/[̀-ͯ]/g, "").replace(/[^a-z0-9\s]/g, " ").replace(/\s+/g, " ").trim();
 
 // Interpreta una frase detta: {answer: indice} | {cmd: "repeat"|"skip"|"stop"|"pause"|"next"} | null se non capita.
@@ -617,6 +945,7 @@ function voiceQuizStart(st) {
     <p class="small muted">Ascolta la domanda e rispondi dicendo il numero (es. «la due», «risposta tre») oppure tocca la risposta. Comandi: «ripeti», «salta», «pausa», «stop». Dopo ogni risposta di' «avanti» o tocca <b>Avanti ▶</b>.</p>
     ${!SpeechRec ? `<p class="vnote">Il riconoscimento vocale non è disponibile su questo browser: le domande vengono lette, rispondi toccando.</p>` : ""}
     ${!hasTTS() ? `<p class="vnote">La lettura vocale non è disponibile su questo browser: leggi le domande sullo schermo${SpeechRec ? " e rispondi a voce o toccando" : ""}.</p>` : ""}
+    ${hasTTS() ? `<h3>Voce</h3><div id="vvoice"></div>` : ""}
     <h3>Velocità lettura</h3>${chips("vrate", VOICE_RATES, P.rate)}
     <h3>Leggi le risposte</h3>${chips("vopts", [["Sì", "1"], ["No", ""]], P.readOpts ? "1" : "")}
     ${exam ? "" : `<h3>Dopo la risposta leggi la spiegazione</h3>${chips("vexpl", [["Sì", "1"], ["No", ""]], P.readExpl ? "1" : "")}`}
@@ -631,6 +960,22 @@ function voiceQuizStart(st) {
     };
   };
   bind("vrate", "rate", Number); bind("vopts", "readOpts", Boolean); bind("vexpl", "readExpl", Boolean);
+  // elenco voci: Chrome lo carica in ritardo, quindi si ridisegna quando arriva
+  const drawVoices = () => {
+    const el = $("#vvoice"); if (!el) return;
+    const vs = itVoices(), cur = pickVoice(voicePrefs());
+    if (!vs.length) { el.innerHTML = `<p class="small muted">Voce predefinita del dispositivo.</p>`; return; }
+    el.innerHTML = `<div class="row"><select id="vsel" style="flex:1;min-width:0">${vs.map((v) => `<option value="${esc(v.voiceURI)}" ${v === cur ? "selected" : ""}>${esc(voiceLabel(v))}</option>`).join("")}</select>
+      <button class="btn secondary" id="vtry" type="button">▶ Prova</button></div>
+      <p class="small muted">Le voci "naturale" e "Google" sono le più naturali ma funzionano solo online.</p>`;
+    $("#vsel").onchange = () => store.set("voiceprefs", { ...voicePrefs(), voice: $("#vsel").value });
+    $("#vtry").onclick = () => {
+      const P2 = voicePrefs(), u = new SpeechSynthesisUtterance("Domanda uno. Qual è la lunghezza corretta del bastoncino?");
+      u.lang = "it-IT"; u.rate = P2.rate; const pv = pickVoice(P2); if (pv) u.voice = pv;
+      try { speechSynthesis.cancel(); speechSynthesis.speak(u); } catch {}
+    };
+  };
+  if (hasTTS()) { drawVoices(); speechSynthesis.onvoiceschanged = () => { if (!$("#vsel")) drawVoices(); }; }
   // il primo avvio deve partire da un tocco: è questo che permette lettura e microfono
   $("#vstart").onclick = () => {
     if (hasTTS()) { try { speechSynthesis.cancel(); speechSynthesis.speak(new SpeechSynthesisUtterance("")); } catch {} }
@@ -659,14 +1004,19 @@ function voiceQuiz(st) {
   voiceCleanup = () => { stopMedia(); document.removeEventListener("visibilitychange", onVis); clearInterval(timerH); };
 
   // Lettura frase per frase: Chrome interrompe le letture troppo lunghe.
+  // Le voci online (Google, Natural) senza rete falliscono: in quel caso si ripete con una voce locale.
+  let localOnly = !navigator.onLine;
   const speakOne = (text) => new Promise((res) => {
     if (!tts || !text) return res();
     const u = new SpeechSynthesisUtterance(text);
     u.lang = "it-IT"; u.rate = P.rate;
-    const it = tts.getVoices().filter((x) => /^it\b|^it[-_]/i.test(x.lang));
-    if (it.length) u.voice = it.find((x) => x.localService) || it[0];
+    const voice = pickVoice(P, localOnly); if (voice) u.voice = voice;
     let done = false; const fin = () => { if (!done) { done = true; res(); } };
-    u.onend = fin; u.onerror = fin;
+    u.onend = fin;
+    u.onerror = (e) => {
+      if (done || !voice || voice.localService || localOnly || ["interrupted", "canceled"].includes(e.error)) return fin();
+      done = true; localOnly = true; speakOne(text).then(res);
+    };
     setTimeout(fin, 3000 + (text.length * 120) / P.rate); // se il browser non segnala la fine
     tts.speak(u);
   });
@@ -732,6 +1082,7 @@ function voiceQuiz(st) {
     <div class="card">
       ${qHeader(cur.q)}
       <div class="question">${esc(cur.q.question)}</div>
+      ${reviewLine(st, cur.q)}
       <div class="opts">${cur.v.options.map((o, i) => `<button class="opt" data-i="${i}" ${phase !== "answer" ? "disabled" : ""}><span class="k">${i + 1}</span><span>${esc(o)}</span></button>`).join("")}</div>
       <div id="fb"></div>
       ${phase === "confirm" ? `<button class="btn block big-btn" id="vnext" style="margin-top:14px">${st.i < n ? "Avanti ▶" : exam ? "Vedi il risultato ▶" : "Vedi il riepilogo ▶"}</button>` : ""}
@@ -842,9 +1193,9 @@ const back_ = () => back();
 
 /* ---------- dialog generico ---------- */
 // onSubmit può restituire "keep" per lasciare aperta la finestra (es. quando apre il passo successivo).
-function dialog(html, onSubmit, { ok = "Invia", onCancel } = {}) {
+function dialog(html, onSubmit, { ok = "Invia", cancel = "Annulla", onCancel } = {}) {
   const d = $("#dlg"), f = $("#dlgForm");
-  f.innerHTML = html + `<p class="small dlg-err" id="dlgErr" role="alert"></p><div class="row end" style="margin-top:14px"><button class="btn secondary" value="cancel" formnovalidate>Annulla</button><button class="btn" value="ok">${ok}</button></div>`;
+  f.innerHTML = html + `<p class="small dlg-err" id="dlgErr" role="alert"></p><div class="row end" style="margin-top:14px"><button class="btn secondary" value="cancel" formnovalidate>${cancel}</button><button class="btn" value="ok">${ok}</button></div>`;
   f.onsubmit = async (e) => {
     if (e.submitter?.value !== "ok") { onCancel?.(); return; }
     e.preventDefault();
@@ -1013,6 +1364,11 @@ async function historyPage() {
     view.innerHTML = `<div class="card empty">${esc(e.message)}</div>`; return;
   }
   if (S.stack[S.stack.length - 1]?.[0] !== historyPage) return;
+  // prove registrate in-app: collegate alle voci dello storico tramite feedback_id
+  let voice = [];
+  try { voice = (await rpc("quiz_voice_list", { p_token: S.token })).items || []; } catch {}
+  if (S.stack[S.stack.length - 1]?.[0] !== historyPage) return;
+  const byFb = {}; voice.forEach((x) => { if (x.feedback_id) byFb[x.feedback_id] = x; });
   if (!list.length) {
     view.innerHTML = `<div class="card empty">Nessuna spiegazione salvata.<br>Allenati con <b>Spiega a voce</b> e salva il feedback dell'IA: lo ritrovi qui.</div>`; return;
   }
@@ -1029,19 +1385,56 @@ async function historyPage() {
       <tbody>${rows.map((r) => `<tr><td>${esc(TOPICS[r.k] || r.k || "–")}</td><td class="num">${r.n}</td><td class="num">${r.avg == null ? `<span class="muted">–</span>` : `<b class="${cls(r.avg)}">${fmtScore(r.avg)}</b>`}</td></tr>`).join("")}</tbody></table>
       <p class="small muted" style="margin-top:8px">In cima gli argomenti con il voto più basso: lì serve più allenamento.</p>
     </div>
+    ${voiceTrend(voice)}
     <h3>Le tue prove</h3>
     <div id="hl">${list.map((f) => `<details class="card hist" data-id="${esc(f.id)}"><summary>
         <div class="row"><span class="small muted">${new Date(f.created_at).toLocaleString("it-IT", { day: "2-digit", month: "2-digit", year: "numeric", hour: "2-digit", minute: "2-digit" })}</span><span class="spacer"></span>${f.score == null ? `<span class="small muted">senza voto</span>` : `<b class="${cls(+f.score)}">${fmtScore(+f.score)}/10</b>`}</div>
         <div class="tag" style="display:inline-block;margin:6px 0">${esc(TOPICS[f.topic] || f.topic || "–")}</div>
         <div class="hist-task">${esc(f.task)}</div></summary>
       <div class="feedback">${esc(f.feedback || "(nessun testo)")}</div>
-      <div class="row end"><button class="btn ghost" data-del="${esc(f.id)}">🗑 Elimina</button></div></details>`).join("")}</div>`;
+      <div class="row end">${byFb[f.id] ? `<button class="btn secondary" data-det="${esc(f.id)}">🔎 Vedi dettaglio</button>` : ""}<button class="btn ghost" data-del="${esc(f.id)}">🗑 Elimina</button></div></details>`).join("")}</div>`;
   $("#hl").onclick = async (e) => {
+    const det = e.target.closest("[data-det]")?.dataset.det;
+    if (det) {
+      const f = list.find((x) => x.id === det);
+      return go(voiceEvalDetail, byFb[det], { topic: f.topic, title: f.task });
+    }
     const id = e.target.closest("[data-del]")?.dataset.del; if (!id) return;
-    if (!confirm("Eliminare questa prova dallo storico?")) return;
-    try { await userRpc("quiz_feedback_delete", { p_id: id }); toast("Prova eliminata"); historyPage(); }
-    catch (err) { if (err.message !== CANCELLED) toast(err.message); }
+    const v = byFb[id]; // prova in-app: si cancella con quiz_voice_delete (elimina anche la copia nello storico)
+    if (!confirm(v ? "Eliminare questa prova? Si cancellano anche la trascrizione e il dettaglio della valutazione." : "Eliminare questa prova dallo storico?")) return;
+    try {
+      if (v) await userRpc("quiz_voice_delete", { p_id: v.id }); else await userRpc("quiz_feedback_delete", { p_id: id });
+      toast("Prova eliminata"); historyPage();
+    } catch (err) { if (err.message !== CANCELLED) toast(err.message); }
   };
+}
+// Andamento delle ultime 10 prove registrate in-app: voto e intercalari al minuto.
+function voiceTrend(items) {
+  const last = items.slice(0, 10).reverse(); // dalla più vecchia alla più recente
+  if (!last.length) return "";
+  const rows = last.map((x) => {
+    const tot = Object.values(x.fillers || {}).reduce((a, n) => a + (+n || 0), 0);
+    return { score: x.score == null ? null : +x.score, fpm: x.duration_sec > 0 ? tot / (x.duration_sec / 60) : null };
+  });
+  const mean = (a) => (a.length ? a.reduce((x, y) => x + y, 0) / a.length : null);
+  const avgS = mean(rows.filter((r) => r.score != null).map((r) => r.score)), avgF = mean(rows.filter((r) => r.fpm != null).map((r) => r.fpm));
+  const fmt1 = (n) => (n == null ? "–" : (Math.round(n * 10) / 10).toLocaleString("it-IT"));
+  return `<h3>Prove registrate nell'app</h3><div class="card">
+    <div class="grid2 stats"><div><div class="big">${fmtScore(avgS)}</div><div class="small muted">voto medio (ultime ${last.length})</div></div>
+    <div><div class="big">${fmt1(avgF)}</div><div class="small muted">intercalari al minuto</div></div></div>
+    <div class="trend" aria-label="Andamento delle ultime prove">${rows.map((r) => `<div class="trend-col" title="Voto ${fmtScore(r.score)} · ${fmt1(r.fpm)} intercalari/min">
+      <div class="trend-bar"><i style="height:${(r.score || 0) * 10}%"></i></div><div class="trend-v">${fmtScore(r.score)}</div><div class="trend-f">${fmt1(r.fpm)}</div></div>`).join("")}</div>
+    <p class="small muted" style="margin-top:6px">Colonne: voto di ogni prova, dalla più vecchia alla più recente. Sotto, in grigio, gli intercalari al minuto (meno è meglio).</p></div>`;
+}
+// Dettaglio di una prova in-app aperto dallo storico.
+function voiceEvalDetail(item, task) {
+  const pool = S.questions.filter((q) => q.topic === item.topic), ctx = { pool: pool.length ? pool : S.questions, topics: item.topic ? [item.topic] : [] };
+  const again = { ...task, points: keyPoints([ctx.pool]) }; // i punti chiave originali non sono salvati: si ricavano dall'argomento
+  renderVoiceEval(item, {
+    retry: async () => { if (store.get("voiceConsent", null) || (await voicePrivacy())) go(voiceEvalPage, again, ctx); },
+    other: () => go(voiceTask, ctx.pool, ctx.topics),
+    close: () => back(),
+  });
 }
 
 /* ---------- i miei risultati ---------- */
