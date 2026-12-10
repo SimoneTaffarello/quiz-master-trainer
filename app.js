@@ -3,6 +3,9 @@
 const CFG = window.QUIZ_CONFIG;
 // Novità mostrate una volta in home dopo l'aggiornamento: aggiungere qui una voce per ogni nuova versione.
 const NOVITA = {
+  "1.6.1": [
+    "🎙️ Spiega a voce: scegli la durata. Con ⚡ 1 minuto rispondi a una domanda precisa, con 📚 5 minuti spieghi un sotto-argomento guidato da alcune domande.",
+  ],
   "1.6.0": [
     "🔁 Ripassa i miei errori: l'app ricorda le domande che hai sbagliato e te le ripropone finché non rispondi giusto 3 volte di fila.",
     "🎙️ Spiega a voce: ora puoi registrarti direttamente nell'app e ricevere voto, trascrizione e intercalari.",
@@ -299,7 +302,44 @@ function keyPoints(groups, max = 8) {
   }
   return out;
 }
-function makeVoiceTask(pool, topics) {
+// Durate di "Spiega a voce": breve e completa si possono registrare nell'app; l'argomento intero solo col messaggio da copiare.
+const VOICE_DURS = { breve: "⚡ 1 minuto", completa: "📚 5 minuti", intero: "🎓 Argomento intero" };
+// Domande che funzionano anche come domande aperte (escluse le "quale delle seguenti…", "NON", "falsa"…).
+const isOpenQ = (q) => !!(q.explanation || "").trim() && !/\b(quale|quali)\s+(delle|tra le|fra le|di queste|di questi)\b|seguent|precedent|falsa|vera\?|corrett[ao] tra/i.test(q.question) && !/\bNON\b/.test(q.question);
+// Capitolo del documento nella fonte ("Manuale 2025, cap. 4.3 (parametro 6)" → "Manuale 2025, cap. 4.3").
+const chapterOf = (q) => {
+  const m = /^(.*?),?\s*(cap\.?\s*\d+(?:\.\d+)?|art\.?\s*\d+)/i.exec(q.source || "");
+  return m ? `${m[1].trim()}, ${m[2].replace(/\s+/g, " ")}` : null;
+};
+// Ordine nel documento: confronta i numeri della fonte ("cap. 4.3 (parametro 6)" → 4, 3, 6; "cap. 4.3.4" → 4, 3, 4).
+const cmpSource = (a, b) => {
+  const na = String(a || "").replace(/\b20\d\d\b/g, "").match(/\d+/g) || [], nb = String(b || "").replace(/\b20\d\d\b/g, "").match(/\d+/g) || [];
+  for (let i = 0; i < Math.max(na.length, nb.length); i++) { const d = (+na[i] || 0) - (+nb[i] || 0); if (d) return d; }
+  return 0;
+};
+const caseTitle = (q) => { const t = q.question.trim(); return `Caso pratico: ${t}${/[.?!]$/.test(t) ? "" : "."} Rispondi spiegando come interverresti e perché.`; };
+function makeVoiceTask(pool, topics, dur = "intero") {
+  if (dur === "breve") { // una domanda precisa, da rispondere in un minuto
+    const open = pool.filter(isOpenQ), q = pick(open.length ? open : pool);
+    return { dur, topic: q.topic, questionId: q.id, title: q.situational ? caseTitle(q) : q.question.trim(), points: [q] };
+  }
+  if (dur === "completa") { // un sotto-argomento: 3-4 domande dello stesso capitolo, oppure un caso pratico o un esercizio
+    const groups = {};
+    pool.filter((q) => isOpenQ(q) && !q.situational).forEach((q) => { const c = chapterOf(q); if (c) (groups[q.topic + "|" + c] ||= []).push(q); });
+    const big = Object.values(groups).filter((g) => g.length >= 3), ok = big.length ? big : Object.values(groups).filter((g) => g.length >= 2);
+    const options = [...(ok.length ? ["cap"] : []), ...(pool.some((q) => q.situational) ? ["sit"] : []), ...(pool.some((q) => q.topic === "eserciziario") ? ["es"] : [])];
+    const k = options.length ? pick(options) : null;
+    if (k === "cap") {
+      // domande consecutive nell'ordine del documento (sottocapitoli e parametri), così ognuna porta alla successiva
+      const all = pick(ok).slice().sort((a, b) => cmpSource(a.source, b.source));
+      const from = Math.floor(Math.random() * Math.max(1, all.length - 3)), g = all.slice(from, from + 4), t = g[0].topic;
+      return { dur, topic: t, title: `Spiega agli allievi seguendo questa traccia (${TOPICS[t] || t}, ${chapterOf(g[0])}):\n${g.map((q) => "• " + q.question.trim()).join("\n")}`, points: g };
+    }
+    if (k) return { ...makeVoiceTaskWhole(pool.filter((q) => (k === "sit" ? q.situational : q.topic === "eserciziario")), topics), dur };
+  }
+  return { ...makeVoiceTaskWhole(pool, topics), dur };
+}
+function makeVoiceTaskWhole(pool, topics) {
   const byTopic = (ts) => S.questions.filter((q) => ts.includes(q.topic));
   const kinds = [];
   const sit = pool.filter((q) => q.situational);
@@ -311,10 +351,10 @@ function makeVoiceTask(pool, topics) {
   if (plain.length) kinds.push("topic");
   const kind = pick(kinds);
   if (kind === "sit") {
-    const q = pick(sit), txt = q.question.trim();
+    const q = pick(sit);
     return {
       topic: q.topic,
-      title: `Caso pratico: ${txt}${/[.?!]$/.test(txt) ? "" : "."} Rispondi spiegando come interverresti e perché.`,
+      title: caseTitle(q),
       points: keyPoints([[q], byTopic(["errori", "didattica", "eserciziario"])]),
     };
   }
@@ -329,9 +369,12 @@ function makeVoiceTask(pool, topics) {
   const t = pick(plain), own = byTopic([t]);
   return { topic: t, title: `Spiega agli allievi: ${TOPICS[t] || t}.`, points: keyPoints(own.length >= 6 ? [own] : [own, byTopic(topics)]) };
 }
+// Punto chiave da una domanda: risposta giusta + spiegazione + fonte.
+const pointText = (q) => `- ${q.options?.[q.answer] ? q.options[q.answer].trim() + ". " : ""}${q.explanation.trim()} (fonte: ${q.source})`;
 function voiceMessage(task) {
+  const time = task.dur === "breve" ? "\nHo al massimo 1 minuto: valuta anche la sintesi." : task.dur === "completa" ? "\nHo al massimo 5 minuti." : "";
   return `Sei un esaminatore esperto del corso Master Trainer di Nordic Walking.
-Ti spiegherò a voce, come davanti a un gruppo di allievi: ${task.title}
+Ti spiegherò a voce, come davanti a un gruppo di allievi: ${task.title}${time}
 Ascoltami senza interrompermi e non rivelarmi i punti chiave prima che io dica 'ho finito'.
 Poi dammi un feedback in quattro punti:
 1) Contenuto: cosa ho detto bene, cosa ho dimenticato, cosa è impreciso rispetto ai punti chiave. Considera solo i punti pertinenti al compito: non togliere punti per argomenti non richiesti.
@@ -340,7 +383,7 @@ Poi dammi un feedback in quattro punti:
 4) Un voto da 1 a 10 e un solo consiglio pratico per la prossima prova.
 Poi chiedimi se voglio riprovare.
 PUNTI CHIAVE:
-${task.points.map((q) => `- ${q.explanation.trim()} (fonte: ${q.source})`).join("\n")}`;
+${task.points.map(pointText).join("\n")}`;
 }
 // Voto nel feedback dell'IA ("Voto: 8,5 / 10", "8.5/10", "Voto finale: 7"): vale l'ultimo trovato.
 function parseScore(t) {
@@ -357,15 +400,16 @@ function parseScore(t) {
 // task: compito già estratto (ritorno dalla valutazione in-app), altrimenti se ne estrae uno nuovo.
 function voiceTask(pool, topics, task) {
   setTitle("Spiega a voce", true); document.onkeydown = null;
-  task ||= makeVoiceTask(pool, topics);
-  const msg = voiceMessage(task);
+  task ||= makeVoiceTask(pool, topics, S.prefs.voiceDur || "breve");
+  const msg = voiceMessage(task), dur = task.dur || "intero";
   const top = S.stack[S.stack.length - 1];
   if (top?.[0] === voiceTask) top[1] = [pool, topics, task]; // tornando indietro si ritrova lo stesso compito
   view.innerHTML = `<div class="card">
-    <div class="face-label">Il tuo compito</div>
+    <div class="tmodes" id="vdur">${Object.entries(VOICE_DURS).map(([k, v]) => `<button class="chip" data-d="${k}" aria-pressed="${dur === k}">${v}</button>`).join("")}</div>
+    <div class="face-label" style="margin-top:14px">Il tuo compito</div>
     <div class="task">${esc(task.title)}</div>
-    <div class="grid2"><button class="btn" id="cp">📋 Copia messaggio</button><button class="btn" id="recEval">🎙️ Registra e valuta qui</button></div>
-    <p class="small" id="recInfo"></p>
+    <div class="grid2"><button class="btn" id="cp">📋 Copia messaggio</button><button class="btn" id="recEval" ${dur === "intero" ? "disabled" : ""}>🎙️ Registra e valuta qui</button></div>
+    <p class="small ${dur === "intero" ? "muted" : ""}" id="recInfo">${dur === "intero" ? "Per registrare e valutare qui scegli ⚡ 1 minuto o 📚 5 minuti." : ""}</p>
     <button class="btn secondary block" id="again" style="margin-top:10px">🔄 Altro compito</button>
     <div id="fallback"></div>
     <p class="small muted" style="margin-top:14px">Incolla il messaggio in Claude, Gemini o ChatGPT, avvia la modalità vocale e spiega. Quando hai finito di' 'ho finito'.</p>
@@ -409,6 +453,11 @@ function voiceTask(pool, topics, task) {
     try { await navigator.clipboard.writeText(msg); toast("Messaggio copiato ✓"); } catch { showFallback(); }
   };
   $("#again").onclick = () => { voiceTask(pool, topics); scrollTo(0, 0); };
+  $("#vdur").onclick = (e) => {
+    const b = e.target.closest(".chip"); if (!b || b.dataset.d === dur) return;
+    S.prefs = { ...S.prefs, voiceDur: b.dataset.d }; store.set("prefs", S.prefs);
+    voiceTask(pool, topics);
+  };
   $("#recEval").onclick = async () => {
     if (!S.token) {
       $("#recInfo").innerHTML = `Accedi con il tuo PIN per la valutazione in-app. <a href="#" id="recLogin">Accedi</a>`;
@@ -416,7 +465,7 @@ function voiceTask(pool, topics, task) {
       return;
     }
     if (!store.get("voiceConsent", null) && !(await voicePrivacy())) return;
-    go(voiceEvalPage, task, { pool, topics });
+    go(voiceRecord, task, dur, { pool, topics });
   };
 }
 
@@ -444,21 +493,6 @@ function voicePrivacy() {
     () => { store.set("voiceConsent", Date.now()); res(true); },
     { ok: "Accetto", cancel: "Non ora", onCancel: () => { store.del("voiceConsent"); res(false); } }));
 }
-function voiceEvalPage(task, ctx) {
-  setTitle("Spiega a voce", true); document.onkeydown = null;
-  view.innerHTML = `<div class="card">
-    <div class="face-label">Il tuo compito</div>
-    <div class="task">${esc(task.title)}</div>
-    <h3>Tipo di prova</h3>
-    <div class="tmodes" id="ek">${Object.entries(EVAL_KINDS).map(([k, v]) => `<button class="chip ekind" data-k="${k}">${v.label}<span class="small">${esc(v.desc)}</span></button>`).join("")}</div>
-    <p class="small muted" id="eused" style="margin-top:12px">Valutazioni usate oggi: …</p>
-  </div>`;
-  $("#ek").onclick = (e) => { const b = e.target.closest(".chip"); if (b) go(voiceRecord, task, b.dataset.k, ctx); };
-  userRpc("quiz_voice_list").then((r) => {
-    if ($("#eused")) $("#eused").textContent = `Valutazioni usate oggi: ${r.used_today}/${r.daily_limit}`;
-  }).catch(() => { if ($("#eused")) $("#eused").textContent = ""; });
-}
-
 // Registratore: audio/mp4 con MediaRecorder se supportato, altrimenti PCM 16 kHz mono convertito in WAV (niente webm).
 async function startRecorder(onLevel) {
   const stream = await navigator.mediaDevices.getUserMedia({ audio: { channelCount: 1, echoCancellation: true, noiseSuppression: true } });
@@ -515,7 +549,7 @@ async function sendVoiceEval(task, kind, clip) {
   fd.append("token", S.token || ""); fd.append("kind", kind);
   if (task.questionId) fd.append("question_id", task.questionId);
   fd.append("topic", task.topic || ""); fd.append("task", task.title.slice(0, 2000));
-  if (task.points?.length) fd.append("points", task.points.map((q) => `- ${q.explanation.trim()} (fonte: ${q.source})`).join("\n").slice(0, 4000));
+  if (task.points?.length) fd.append("points", task.points.map(pointText).join("\n").slice(0, 4000));
   fd.append("duration", String(clip.sec));
   fd.append("audio", clip.blob, clip.blob.type === "audio/wav" ? "spiegazione.wav" : "spiegazione.m4a");
   const r = await fetch(`${CFG.supabaseUrl}/functions/v1/quiz-voice-eval`, {
@@ -540,8 +574,10 @@ function voiceRecord(task, kind, ctx) {
     view.innerHTML = `<div class="card">${taskBox}
       <p class="small muted">Hai al massimo <b>${fmtClock(K.sec)}</b>. ${esc(K.desc)}</p>
       ${note ? `<p class="vnote">${esc(note)}</p>` : ""}
-      <button class="btn block big-btn" id="rgo" style="margin-top:12px">● Registra</button></div>`;
+      <button class="btn block big-btn" id="rgo" style="margin-top:12px">● Registra</button>
+      <p class="small muted" id="eused" style="margin-top:10px"></p></div>`;
     $("#rgo").onclick = start;
+    userRpc("quiz_voice_list").then((r) => { if ($("#eused")) $("#eused").textContent = `Valutazioni usate oggi: ${r.used_today}/${r.daily_limit}`; }).catch(() => {});
   }
   async function start() {
     $("#rgo").disabled = true;
@@ -612,9 +648,9 @@ function voiceRecord(task, kind, ctx) {
     if (!alive) return;
     busy(null);
     renderVoiceEval({ ...r, kind, duration_sec: clip.sec }, {
-      retry: () => back(),
+      retry: () => { dropClip(); ready(); scrollTo(0, 0); },
       other: () => voiceAnotherTask(ctx),
-      close: () => { S.stack.pop(); back(); }, // torna al compito
+      close: () => back(), // torna al compito
     });
   }
   ready();
@@ -1429,9 +1465,11 @@ function voiceTrend(items) {
 // Dettaglio di una prova in-app aperto dallo storico.
 function voiceEvalDetail(item, task) {
   const pool = S.questions.filter((q) => q.topic === item.topic), ctx = { pool: pool.length ? pool : S.questions, topics: item.topic ? [item.topic] : [] };
-  const again = { ...task, points: keyPoints([ctx.pool]) }; // i punti chiave originali non sono salvati: si ricavano dall'argomento
+  // con una domanda precisa i punti chiave li ricava la funzione; altrimenti si ricavano dall'argomento
+  const q = item.question_id && S.questions.find((x) => x.id === item.question_id);
+  const again = { ...task, dur: item.kind, questionId: q ? q.id : undefined, points: q ? [q] : keyPoints([ctx.pool]) };
   renderVoiceEval(item, {
-    retry: async () => { if (store.get("voiceConsent", null) || (await voicePrivacy())) go(voiceEvalPage, again, ctx); },
+    retry: async () => { if (store.get("voiceConsent", null) || (await voicePrivacy())) go(voiceRecord, again, item.kind, ctx); },
     other: () => go(voiceTask, ctx.pool, ctx.topics),
     close: () => back(),
   });

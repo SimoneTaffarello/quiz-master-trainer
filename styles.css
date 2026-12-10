@@ -77,7 +77,7 @@ textarea{min-height:80px;resize:vertical}
 .flash{min-height:260px;display:flex;flex-direction:column;justify-content:center;cursor:pointer;user-select:none}
 .flash .face-label{font-size:.75rem;text-transform:uppercase;letter-spacing:.06em;color:var(--muted);margin-bottom:6px}
 .face-label{font-size:.75rem;text-transform:uppercase;letter-spacing:.06em;color:var(--muted);margin-bottom:6px}
-.task{font-size:1.3rem;font-weight:700;line-height:1.35;margin:4px 0 16px}
+.task{font-size:1.3rem;font-weight:700;line-height:1.35;margin:4px 0 16px;white-space:pre-line}
 .tmodes{display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));gap:8px}
 .tmodes .chip{padding:12px;font-weight:600}
 .big-btn{font-size:1.1rem;min-height:56px}
@@ -108,7 +108,7 @@ details.hist>summary::-webkit-details-marker{display:none}
 details.hist[open]>summary{border-bottom:1px solid var(--line)}
 details.hist>:not(summary){margin:0 16px}
 details.hist .row.end{padding:6px 0 10px}
-.hist-task{font-weight:600}
+.hist-task{font-weight:600;white-space:pre-line}
 .feedback{white-space:pre-wrap;overflow-wrap:anywhere;padding:12px 0;font-size:.95rem}
 .tag.lock{background:var(--ko-bg);color:var(--ko);border-color:transparent}
 input[type=number]{width:100%;padding:12px;border:1px solid var(--line);border-radius:10px;background:var(--surface);color:var(--text);font:inherit}

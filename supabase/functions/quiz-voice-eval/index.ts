@@ -7,7 +7,7 @@
 //   QUIZ_GEMINI_API_KEY  chiave gratuita da Google AI Studio (account personale)
 //                        (nome diverso da GEMINI_API_KEY, che è la chiave di NW Style nello stesso progetto)
 //   QUIZ_GEMINI_MODEL    facoltativo: uno o più modelli separati da virgola, provati in ordine se il precedente
-//                        è sovraccarico. Default "gemini-3.8-flash,gemini-3.6-flash,gemini-3.1-flash-lite".
+//                        è sovraccarico. Default "gemini-3.6-flash,gemini-3.8-flash,gemini-3.1-flash-lite".
 // SUPABASE_URL e SUPABASE_SERVICE_ROLE_KEY sono già disponibili di default.
 //
 // Richiesta: POST multipart/form-data
@@ -31,9 +31,11 @@ const CORS = {
 const MAX_BYTES = 12 * 1024 * 1024;           // 12 MB
 const MAX_SEC = { breve: 75, completa: 320 }; // margine sui 60 s / 300 s
 const ALLOWED = ["audio/mp4", "audio/aac", "audio/wav", "audio/x-wav", "audio/ogg", "audio/mpeg", "audio/webm"];
-const MODELS = (Deno.env.get("QUIZ_GEMINI_MODEL") || "gemini-3.8-flash,gemini-3.6-flash,gemini-3.1-flash-lite")
+// 3.6 prima: a dicembre 2026 il 3.8 nel piano gratuito era spesso sovraccarico o bloccato.
+const MODELS = (Deno.env.get("QUIZ_GEMINI_MODEL") || "gemini-3.6-flash,gemini-3.8-flash,gemini-3.1-flash-lite")
   .split(",").map((m) => m.trim()).filter(Boolean);
 const BUDGET_MS = 135_000; // la funzione viene chiusa a 150 s: si risponde prima con un errore chiaro
+const MODEL_WAIT_MS = { breve: 40_000, completa: 70_000 }; // attesa massima per modello prima di passare al successivo
 
 const json = (body: unknown, status = 200) =>
   new Response(JSON.stringify(body), { status, headers: { ...CORS, "Content-Type": "application/json" } });
@@ -150,7 +152,7 @@ VALUTAZIONE: voto da 1 a 10 (anche mezzi punti), sincero e costruttivo, rivolgen
         try {
           gRes = await fetch(`https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent`, {
             method: "POST",
-            signal: AbortSignal.timeout(Math.min(BUDGET_MS - (Date.now() - t0), 100_000)),
+            signal: AbortSignal.timeout(Math.min(BUDGET_MS - (Date.now() - t0), MODEL_WAIT_MS[kind])),
             headers: { "Content-Type": "application/json", "x-goog-api-key": apiKey },
             body: JSON.stringify({
               contents: [{ role: "user", parts: [{ text: prompt }, audioPart] }],
