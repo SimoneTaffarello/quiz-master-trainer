@@ -3,6 +3,12 @@
 const CFG = window.QUIZ_CONFIG;
 // Novità mostrate una volta in home dopo l'aggiornamento: aggiungere qui una voce per ogni nuova versione.
 const NOVITA = {
+  "1.7.0": [
+    "⭐ Allenati oggi: un tocco e l'app prepara la sessione con i tuoi errori, gli argomenti dove sbagli di più e domande nuove.",
+    "🎙️ Quiz a voce: ora puoi rispondere anche leggendo la risposta o spiegandola con parole tue (scegli in «Come rispondi»).",
+    "🔊 Lo schermo resta acceso durante il quiz a voce e mentre registri in Spiega a voce, e la lettura all'avvio è più affidabile.",
+    "🎙️ Un breve suono ti dice quando parlare, e se ti prendi qualche secondo per pensare il microfono resta in ascolto.",
+  ],
   "1.6.1": [
     "🎙️ Spiega a voce: scegli la durata. Con ⚡ 1 minuto rispondi a una domanda precisa, con 📚 5 minuti spieghi un sotto-argomento guidato da alcune domande.",
   ],
@@ -124,6 +130,20 @@ async function loadQuestions(code) {
 // Il quiz a voce registra qui come fermare lettura e microfono quando si cambia schermata.
 let voiceCleanup = null;
 function stopVoice() { const f = voiceCleanup; voiceCleanup = null; f?.(); }
+// Schermo acceso durante quiz a voce e registrazioni (Wake Lock); dove non è supportato non fa nulla.
+// Il browser lo rilascia quando l'app va in secondo piano: al ritorno si richiede, se serve ancora.
+const wake = { lock: null, want: false };
+async function keepAwake(on) {
+  wake.want = on;
+  try {
+    if (!on) { const l = wake.lock; wake.lock = null; await l?.release(); return; }
+    if (wake.lock || !("wakeLock" in navigator) || document.hidden) return;
+    const l = await navigator.wakeLock.request("screen");
+    if (!wake.want || wake.lock) return void l.release(); // spento (o già richiesto) nel frattempo
+    wake.lock = l; l.addEventListener("release", () => { if (wake.lock === l) wake.lock = null; });
+  } catch {}
+}
+document.addEventListener("visibilitychange", () => { if (!document.hidden && wake.want) keepAwake(true); });
 function go(fn, ...args) { stopVoice(); S.stack.push([fn, args]); fn(...args); scrollTo(0, 0); }
 function back() { stopVoice(); stopTimer(); S.stack.pop(); const p = S.stack[S.stack.length - 1]; if (p) p[0](...p[1]); else home(); scrollTo(0, 0); }
 $("#btnBack").onclick = () => {
@@ -187,6 +207,8 @@ function home() {
   ${S.updatedFrom && NOVITA[CFG.appVersion] ? `<div class="card news" id="news"><b>✨ App aggiornata alla versione ${esc(CFG.appVersion)}</b>
     <ul>${NOVITA[CFG.appVersion].map((t) => `<li>${esc(t)}</li>`).join("")}</ul>
     <div class="row end"><button class="btn secondary" id="newsOk">Ho capito</button></div></div>` : ""}
+  <button class="btn block big-btn today-btn" id="today">⭐ Allenati oggi</button>
+  <p class="small muted today-sub">Ripasso degli errori + argomenti dove sbagli di più + domande nuove</p>
   <div class="grid2">
     <button class="mode" data-m="train"><b>🎯 Allenamento</b><span>Scegli argomenti e livello, spiegazione dopo ogni risposta</span></button>
     <button class="mode" data-m="exam"><b>⏱️ Simulazione esame</b><span>${CFG.examQuestions} domande in ${CFG.examMinutes} minuti, si supera con 8/10</span></button>
@@ -212,6 +234,7 @@ function home() {
   <p class="small muted" style="text-align:center;margin-top:16px">v${CFG.appVersion} · <a href="#" id="chpin" class="muted">Cambia PIN</a> · <a href="#" id="vpriv" class="muted">Rivedi avviso privacy</a> · <a href="#" id="logout" class="muted">Esci</a></p>`;
   view.querySelectorAll(".mode[data-m]").forEach((b) => (b.onclick = () => ({ train: () => go(setup, "train"), exam: () => go(examIntro), flash: () => go(setup, "flash") }[b.dataset.m]())));
   $("#prop").onclick = () => go(proposeForm);
+  $("#today").onclick = todayDialog;
   if ($("#newsOk")) $("#newsOk").onclick = () => { S.updatedFrom = null; $("#news").remove(); };
   $("#fonti").onclick = () => go(fontiPage);
   $("#pods").onclick = () => go(podcastPage);
@@ -566,7 +589,7 @@ function voiceRecord(task, kind, ctx) {
   let rec = null, clip = null, alive = true, timer = null;
   const busy = (msg) => { S.inProgress = !!msg; S.leaveMsg = msg || null; };
   const dropClip = () => { if (clip?.url) URL.revokeObjectURL(clip.url); clip = null; };
-  voiceCleanup = () => { alive = false; clearInterval(timer); rec?.cancel(); rec = null; dropClip(); busy(null); };
+  voiceCleanup = () => { alive = false; clearInterval(timer); rec?.cancel(); rec = null; dropClip(); busy(null); keepAwake(false); };
   const taskBox = `<div class="face-label">Il tuo compito · ${esc(K.label)}</div><div class="task">${esc(task.title)}</div>`;
 
   function ready(note = "") {
@@ -590,7 +613,7 @@ function voiceRecord(task, kind, ctx) {
         : "Non riesco ad accedere al microfono su questo dispositivo.");
     }
     if (!alive) return r.cancel();
-    rec = r; busy("Interrompere la registrazione? Verrà persa.");
+    rec = r; busy("Interrompere la registrazione? Verrà persa."); keepAwake(true); // lo schermo spento fermerebbe la registrazione
     const t0 = Date.now();
     view.innerHTML = `<div class="card">${taskBox}
       <div class="countdown" id="rcd">${fmtClock(K.sec)}</div>
@@ -598,7 +621,7 @@ function voiceRecord(task, kind, ctx) {
       <button class="btn block big-btn" id="rstop" style="margin-top:16px">■ Ho finito</button></div>`;
     const finish = async (timeUp) => {
       clearInterval(timer); if (!rec) return;
-      const r2 = rec; rec = null;
+      const r2 = rec; rec = null; keepAwake(false);
       const sec = Math.min(K.sec, Math.round((Date.now() - t0) / 1000));
       const blob = await r2.stop();
       if (!alive) return;
@@ -724,7 +747,7 @@ function qHeader(q) {
 function runQuiz(st) {
   st.i ??= 0; st.ok ??= 0; st.answers ??= [];
   const exam = st.mode === "exam";
-  setTitle(exam ? "Simulazione esame" : st.review ? "Ripassa i miei errori" : "Allenamento", true);
+  setTitle(exam ? "Simulazione esame" : st.review ? "Ripassa i miei errori" : st.today ? "Allenati oggi" : "Allenamento", true);
   S.inProgress = true;
   if (st.i >= st.list.length) return exam ? examResult(st) : endQuiz(st);
   const q = st.list[st.i]; const v = (st.cur ||= shuffledView(q));
@@ -765,15 +788,23 @@ function runQuiz(st) {
 function endQuiz(st) {
   stopVoice(); S.inProgress = false; document.onkeydown = null;
   const n = st.answers.length, pct = Math.round((st.ok / n) * 100); // interrotto con "stop": contano le domande affrontate
-  setTitle(st.review ? "Ripassa i miei errori" : st.mode === "quiz_voce" ? "Quiz a voce" : "Allenamento", true);
+  setTitle(st.review ? "Ripassa i miei errori" : st.today ? "Allenati oggi" : st.mode === "quiz_voce" ? "Quiz a voce" : "Allenamento", true);
+  const weak = st.today && (st.weak || []).find((t) => S.questions.some((q) => q.topic === t));
   // imparate: erano a 2 giuste di fila e in questo ripasso sono arrivate a 3
   const learned = st.review ? st.answers.filter((a) => a.ok && (st.review[a.q.id]?.streak ?? 0) >= 2).length : 0;
   view.innerHTML = `<div class="card" style="text-align:center"><h2>${st.stopped ? "Quiz interrotto" : "Fine sessione"}</h2><div class="big ${pct >= 80 ? "pass" : pct >= 60 ? "" : "fail"}">${pct}%</div><p>${st.ok} risposte giuste su ${n}${st.stopped ? ` (${n} di ${st.list.length} domande affrontate)` : ""}</p>
   ${st.review ? `<p><b>Imparate in questo ripasso: ${learned}</b></p>` : ""}
   <p class="small muted" id="saveNote"></p></div>
+  ${weak ? `<div class="card" id="weakBox"><p>Vuoi fare una spiegazione a voce su <b>${esc(TOPICS[weak] || weak)}</b>?</p>
+    <p class="small muted">È l'argomento dove sbagli di più: una prova breve da 1 minuto.</p>
+    <div class="grid2"><button class="btn" id="weakGo">🎙️ Sì, spiega a voce</button><button class="btn secondary" id="weakNo">No, grazie</button></div></div>` : ""}
   ${wrongList(st)}
   <div class="grid2"><button class="btn secondary" id="h">Torna alla home</button><button class="btn" id="again">Nuova sessione</button></div>`;
   $("#h").onclick = home; $("#again").onclick = () => { S.stack.pop(); const p = S.stack[S.stack.length - 1]; p ? p[0](...p[1]) : home(); };
+  if (weak) {
+    $("#weakNo").onclick = () => $("#weakBox").remove();
+    $("#weakGo").onclick = () => { const pool = S.questions.filter((q) => q.topic === weak); go(voiceTask, pool, [weak], makeVoiceTask(pool, [weak], "breve")); };
+  }
   statsUpdate(st); saveResult(st);
 }
 /* ---------- risultati salvati (solo con l'accesso allo storico) ---------- */
@@ -909,9 +940,62 @@ async function smartReviewPage() {
   $("#svoice").onclick = () => go(voiceQuizStart, { list, mode: "quiz_voce", topic: "Ripasso errori", review: info });
 }
 
+/* ---------- allenati oggi (piano personalizzato dal server) ---------- */
+function todayDialog() {
+  let n = [10, 20, 30].includes(S.prefs.todayN) ? S.prefs.todayN : 10, how = S.prefs.todayHow === "voce" ? "voce" : "quiz";
+  const chips = (id, items, cur) => `<div class="chips" id="${id}">${items.map(([l, v]) => `<button type="button" class="chip" data-v="${v}" aria-pressed="${String(cur) === String(v)}">${l}</button>`).join("")}</div>`;
+  dialog(`<h2>⭐ Allenati oggi</h2>
+    <h3>Quante domande?</h3>${chips("tdN", [["10", 10], ["20", 20], ["30", 30]], n)}
+    <h3>Come?</h3>${chips("tdH", [["📝 Quiz normale", "quiz"], ["🎙️ Quiz a voce", "voce"]], how)}`,
+    async () => {
+      S.prefs = { ...S.prefs, todayN: n, todayHow: how }; store.set("prefs", S.prefs);
+      setTimeout(() => todayStart(n, how)); // dopo la chiusura della finestra
+    }, { ok: "Inizia" });
+  const pickChip = (id, set) => ($("#" + id).onclick = (e) => {
+    const b = e.target.closest(".chip"); if (!b) return; set(b.dataset.v);
+    $("#" + id).querySelectorAll(".chip").forEach((c) => c.setAttribute("aria-pressed", c === b));
+  });
+  pickChip("tdN", (v) => (n = +v)); pickChip("tdH", (v) => (how = v));
+}
+async function todayStart(n, how) {
+  let list = [], weak = [], planned = false;
+  if (S.token && navigator.onLine) {
+    view.innerHTML = `<div class="card empty"><div class="spinner"></div><p>Preparo il tuo allenamento…</p></div>`;
+    try {
+      await S.statsPending;
+      const r = await userRpc("quiz_daily_plan", { p_size: n });
+      const byId = new Map(S.questions.map((q) => [q.id, q]));
+      list = (r?.ids || []).map((id) => byId.get(id)).filter(Boolean); // solo le domande presenti sul dispositivo
+      weak = r?.weak_topics || []; planned = true;
+    } catch (e) {
+      if (e.message === CANCELLED) return home();
+      toast("Piano personalizzato non disponibile: domande casuali.");
+    }
+  } else if (!S.token) toast("Accedi con il PIN: l'allenamento si adatta ai tuoi errori");
+  if (!planned || !list.length) list = shuffle(S.questions).slice(0, n); // se ce ne sono meno di n, quelle che ci sono
+  if (!list.length) { toast("Nessuna domanda disponibile: tocca ⟳ Aggiorna."); return home(); }
+  const st = { list: shuffle(list), mode: how === "voce" ? "quiz_voce" : "train", topic: "Allenati oggi", today: true, weak };
+  S.stack = [[home, []]];
+  how === "voce" ? go(voiceQuizStart, st) : go(runQuiz, st);
+}
+
 /* ---------- quiz a voce ---------- */
 const SpeechRec = window.SpeechRecognition || window.webkitSpeechRecognition;
 const hasTTS = () => "speechSynthesis" in window && "SpeechSynthesisUtterance" in window;
+const SILENCE_MS = 60000; // quanto si riascolta in silenzio prima di chiedere di toccare
+// Segnale "parla ora": tono breve con Web Audio (il contesto va creato da un tocco: vedi «Inizia»).
+let beepCtx = null;
+function beep(silent) {
+  try {
+    beepCtx ||= new (window.AudioContext || window.webkitAudioContext)();
+    beepCtx.resume?.().catch(() => {});
+    if (silent) return;
+    const o = beepCtx.createOscillator(), gn = beepCtx.createGain(), t = beepCtx.currentTime;
+    o.frequency.value = 880;
+    gn.gain.setValueAtTime(0.0001, t); gn.gain.exponentialRampToValueAtTime(0.25, t + 0.015); gn.gain.exponentialRampToValueAtTime(0.0001, t + 0.16);
+    o.connect(gn); gn.connect(beepCtx.destination); o.start(t); o.stop(t + 0.18);
+  } catch {}
+}
 const NUM_WORDS = ["uno", "due", "tre", "quattro", "cinque", "sei"];
 const VOICE_NUMS = [
   ["uno", "1", "prima", "primo", "a"], ["due", "2", "seconda", "secondo", "b", "bi"], ["tre", "3", "terza", "terzo", "c", "ci"],
@@ -920,7 +1004,13 @@ const VOICE_NUMS = [
 const VOICE_LETTERS = new Set(["a", "b", "bi", "c", "ci", "d", "di", "e", "f", "effe"]);
 const VOICE_STOPWORDS = new Set("della delle degli dello dalla dalle dagli sono come anche quando quale quali questo questa quello quella perche sempre molto nella nelle negli tutti tutte essere".split(" "));
 const VOICE_RATES = [["Lenta", 0.85], ["Normale", 1], ["Veloce", 1.2]];
-const voicePrefs = () => ({ rate: 1, readOpts: true, readExpl: true, voice: "", ...store.get("voiceprefs", {}) });
+const voicePrefs = () => ({ rate: 1, readOpts: true, readExpl: true, voice: "", answerMode: "numero", ...store.get("voiceprefs", {}) });
+// Come si risponde nel quiz a voce: il numero (predefinito), leggendo la risposta, o con parole proprie.
+const ANSWER_MODES = [
+  ["numero", "① Con il numero", "Di' il numero della risposta"],
+  ["lettura", "② Leggendo la risposta", "Leggi ad alta voce la riga che ritieni giusta"],
+  ["parole", "③ Con parole tue", "Spiega la risposta giusta con parole tue"],
+];
 // Voci italiane dalla più naturale: "Natural"/"Online" (Edge), poi "Google" (Chrome), per ultime quelle di sistema.
 const voiceRank = (v) => (/natural/i.test(v.name) ? 0 : /online/i.test(v.name) ? 1 : /google/i.test(v.name) ? 2 : 3);
 const itVoices = () => (hasTTS() ? speechSynthesis.getVoices() : []).filter((x) => /^it\b|^it[-_]/i.test(x.lang))
@@ -933,6 +1023,77 @@ function pickVoice(P, localOnly) {
   return ok.find((x) => x.voiceURI === P.voice) || ok[0] || null;
 }
 const normVoice = (s) => String(s || "").toLowerCase().normalize("NFD").replace(/[̀-ͯ]/g, "").replace(/[^a-z0-9\s]/g, " ").replace(/\s+/g, " ").trim();
+
+/* risposta a parole: confronto locale tra la frase detta e il testo delle risposte */
+// parole vuote ("è" diventa "e" con la normalizzazione); "non" NON si toglie: cambia il senso
+const WORD_STOP = new Set("il lo la l i gli le un una di d a da in con su per tra fra e o che del della dei delle al alla si".split(" "));
+const wordTokens = (s) => normVoice(s).split(" ").filter((x) => x && !WORD_STOP.has(x));
+// uguali a meno di una lettera (bastoncino/bastoncini, appoggio/appoggi): solo per parole di almeno 4 lettere
+function nearWord(a, b) {
+  if (a === b) return true;
+  if (Math.min(a.length, b.length) < 4 || Math.abs(a.length - b.length) > 1) return false;
+  let i = 0, j = 0, d = 0;
+  while (i < a.length && j < b.length) {
+    if (a[i] === b[j]) { i++; j++; continue; }
+    if (++d > 1) return false;
+    if (a.length > b.length) i++; else if (b.length > a.length) j++; else { i++; j++; }
+  }
+  return d + (a.length - i) + (b.length - j) <= 1;
+}
+// Dice sui token (2·comuni / totale) + piccolo bonus per coppie di parole consecutive in comune; negazione diversa = metà.
+function wordScore(said, opt) {
+  if (!said.length || !opt.length) return 0;
+  const used = new Set(); let common = 0;
+  for (const w of said) { const k = opt.findIndex((x, j) => !used.has(j) && nearWord(w, x)); if (k >= 0) { used.add(k); common++; } }
+  let s = (2 * common) / (said.length + opt.length);
+  const pairs = (a) => a.slice(1).map((x, i) => [a[i], x]);
+  const op = pairs(opt), shared = pairs(said).filter(([a, b]) => op.some(([c, d]) => nearWord(a, c) && nearWord(b, d))).length;
+  s = Math.min(1, s + Math.min(0.15, shared * 0.05));
+  if (said.includes("non") !== opt.includes("non")) s /= 2;
+  return s;
+}
+// {i, score, sure}: sicura con punteggio ≥ 0,60 e almeno 0,15 di distacco dalla seconda
+function matchAnswer(text, options) {
+  const said = wordTokens(text);
+  const sc = options.map((o) => wordScore(said, wordTokens(o)));
+  const sorted = [...sc].sort((a, b) => b - a), best = sorted[0] ?? 0, i = sc.indexOf(best);
+  return { i, score: best, sure: best >= 0.6 && best - (sorted[1] ?? 0) >= 0.15 };
+}
+// Comandi validi solo se detti da soli, come frase intera (per non confonderli con il contenuto della risposta).
+const WHOLE_CMDS = {
+  repeat: ["ripeti", "ripetere", "ripetimi", "rileggi", "ripeti la domanda"], skip: ["salta", "saltala", "passo", "salta la domanda"],
+  stop: ["stop", "basta", "fine", "termina"], pause: ["pausa"],
+};
+function wholeCommand(text) {
+  const t = normVoice(text);
+  for (const k in WHOLE_CMDS) if (WHOLE_CMDS[k].includes(t)) return { cmd: k };
+  return null;
+}
+// Frase fatta solo del numero ("tre", "la 3", "risposta quattro"): vale come risposta numerica.
+function pureNumber(text, n) {
+  const w = normVoice(text).split(" ").filter((x) => !["la", "risposta", "numero"].includes(x));
+  if (w.length !== 1) return null;
+  const i = [["uno", "1"], ["due", "2"], ["tre", "3"], ["quattro", "4"]].findIndex((a) => a.includes(w[0]));
+  return i >= 0 && i < n ? i : null;
+}
+// Verifica di Gemini (funzione quiz-answer-check), solo quando il confronto locale non è sicuro.
+async function answerCheck(questionId, transcript, mode) {
+  const ctl = new AbortController(), t = setTimeout(() => ctl.abort(), 25000);
+  try {
+    const r = await fetch(`${CFG.supabaseUrl}/functions/v1/quiz-answer-check`, {
+      method: "POST", signal: ctl.signal,
+      headers: { apikey: CFG.supabaseKey, Authorization: `Bearer ${CFG.supabaseKey}`, "Content-Type": "application/json" },
+      body: JSON.stringify({ token: S.token, question_id: questionId, transcript, mode }),
+    });
+    let data = null; try { data = await r.json(); } catch {}
+    if (data?.used_today != null) store.set("acUsed", { day: romeDay(), used: data.used_today, limit: data.daily_limit });
+    if (!r.ok || !data || data.error) throw new Error((data && data.error) || "errore_server");
+    return data;
+  } finally { clearTimeout(t); }
+}
+const romeDay = () => new Date().toLocaleDateString("en-CA", { timeZone: "Europe/Rome" });
+// testo breve di una risposta, da leggere dopo "Hai scelto la tre"
+const shortOpt = (s, max = 70) => { s = String(s).trim().replace(/[.;]$/, ""); return s.length <= max ? s : s.slice(0, max).replace(/\s+\S*$/, "") + "…"; };
 
 // Interpreta una frase detta: {answer: indice} | {cmd: "repeat"|"skip"|"stop"|"pause"|"next"} | null se non capita.
 function parseVoice(text, options, phase) {
@@ -978,9 +1139,12 @@ function voiceQuizStart(st) {
   view.innerHTML = `<div class="card">
     <h2>🎙️ ${exam ? "Simulazione a voce" : "Quiz a voce"}</h2>
     <p>${st.list.length} domande${exam ? ` · ${CFG.examMinutes} minuti · soglia ${Math.round(CFG.passThreshold * 10)}/10, correzioni alla fine` : ""}.</p>
-    <p class="small muted">Ascolta la domanda e rispondi dicendo il numero (es. «la due», «risposta tre») oppure tocca la risposta. Comandi: «ripeti», «salta», «pausa», «stop». Dopo ogni risposta di' «avanti» o tocca <b>Avanti ▶</b>.</p>
+    <p class="small muted">Ascolta la domanda e rispondi a voce oppure tocca la risposta. Comandi (detti da soli): «ripeti», «salta», «pausa», «stop». Dopo ogni risposta di' «avanti» o tocca <b>Avanti ▶</b>.</p>
     ${!SpeechRec ? `<p class="vnote">Il riconoscimento vocale non è disponibile su questo browser: le domande vengono lette, rispondi toccando.</p>` : ""}
     ${!hasTTS() ? `<p class="vnote">La lettura vocale non è disponibile su questo browser: leggi le domande sullo schermo${SpeechRec ? " e rispondi a voce o toccando" : ""}.</p>` : ""}
+    ${SpeechRec ? `<h3>Come rispondi</h3>
+    <div class="tmodes" id="vans">${ANSWER_MODES.map(([k, l, d]) => `<button class="chip ekind" data-v="${k}" aria-pressed="${P.answerMode === k}">${l}<span class="small">${d}</span></button>`).join("")}</div>
+    <p class="small muted" id="vansInfo"></p>` : ""}
     ${hasTTS() ? `<h3>Voce</h3><div id="vvoice"></div>` : ""}
     <h3>Velocità lettura</h3>${chips("vrate", VOICE_RATES, P.rate)}
     <h3>Leggi le risposte</h3>${chips("vopts", [["Sì", "1"], ["No", ""]], P.readOpts ? "1" : "")}
@@ -995,7 +1159,19 @@ function voiceQuizStart(st) {
       el.querySelectorAll(".chip").forEach((c) => c.setAttribute("aria-pressed", c === b));
     };
   };
-  bind("vrate", "rate", Number); bind("vopts", "readOpts", Boolean); bind("vexpl", "readExpl", Boolean);
+  bind("vrate", "rate", Number); bind("vopts", "readOpts", Boolean); bind("vexpl", "readExpl", Boolean); bind("vans", "answerMode", String);
+  // modalità a parole: come si chiude la risposta e quante verifiche avanzate sono state usate oggi
+  const ansInfo = () => {
+    const el = $("#vansInfo"); if (!el) return;
+    const m = voicePrefs().answerMode, u = store.get("acUsed", null);
+    el.innerHTML = [
+      m === "numero" ? "" : `Parla liberamente: quando hai finito resta un attimo in silenzio o tocca <b>✓ Ho risposto</b>.`,
+      m !== "numero" && !S.token ? "Accedi con il PIN per la verifica completa delle risposte a parole." : "",
+      u && u.day === romeDay() ? `Verifiche avanzate oggi: ${u.used}/${u.limit}` : "",
+    ].filter(Boolean).join("<br>");
+  };
+  if ($("#vans")) $("#vans").addEventListener("click", ansInfo);
+  ansInfo();
   // elenco voci: Chrome lo carica in ritardo, quindi si ridisegna quando arriva
   const drawVoices = () => {
     const el = $("#vvoice"); if (!el) return;
@@ -1013,8 +1189,17 @@ function voiceQuizStart(st) {
   };
   if (hasTTS()) { drawVoices(); speechSynthesis.onvoiceschanged = () => { if (!$("#vsel")) drawVoices(); }; }
   // il primo avvio deve partire da un tocco: è questo che permette lettura e microfono
-  $("#vstart").onclick = () => {
-    if (hasTTS()) { try { speechSynthesis.cancel(); speechSynthesis.speak(new SpeechSynthesisUtterance("")); } catch {} }
+  // poi una breve attesa (e le voci, se non sono ancora caricate): una lettura avviata subito dopo lo sblocco a volte va persa
+  $("#vstart").onclick = async () => {
+    $("#vstart").disabled = true;
+    beep(true); // prepara il suono "parla ora" finché c'è il tocco
+    if (hasTTS()) {
+      try { speechSynthesis.cancel(); speechSynthesis.speak(new SpeechSynthesisUtterance("")); } catch {}
+      const t0 = Date.now();
+      await new Promise((r) => setTimeout(r, 500));
+      while (!speechSynthesis.getVoices().length && Date.now() - t0 < 1500) await new Promise((r) => setTimeout(r, 100));
+    }
+    if (!$("#vstart")) return; // uscito nel frattempo
     if (exam) st.end = Date.now() + CFG.examMinutes * 60000;
     voiceQuiz(st);
   };
@@ -1027,36 +1212,52 @@ function voiceQuiz(st) {
   let gen = 0;          // ogni cambio di fase invalida letture e ascolti in corso
   let rec = null, paused = false, phase = "answer", fails = 0, micQ = false, q = null, v = null, last = null, confirmTries = 0;
   let micOff = !SpeechRec, micNote = ""; // permesso negato o rete assente: solo ascolto per il resto di questo quiz
+  // risposta a parole: numQ = per questa domanda si torna al numero; zeroTries = risposte non capite da Gemini
+  const words = SpeechRec && P.answerMode !== "numero" ? P.answerMode : null;
+  let numQ = false, zeroTries = 0;
   const wait = (ms) => new Promise((r) => setTimeout(r, ms));
 
   const status = (txt, cls = "") => { const el = $("#vs"); if (el) { el.textContent = txt; el.className = "vstatus " + cls; } };
+  let lastCancel = 0;
   const stopMedia = () => {
     gen++;
-    try { tts?.cancel(); } catch {}
+    try { tts?.cancel(); lastCancel = Date.now(); } catch {}
     if (rec) { const r = rec; rec = null; try { r.abort(); } catch {} }
   };
   const onVis = () => { if (document.hidden && !paused) pause(); };
   document.addEventListener("visibilitychange", onVis);
-  voiceCleanup = () => { stopMedia(); document.removeEventListener("visibilitychange", onVis); clearInterval(timerH); };
+  keepAwake(true);
+  voiceCleanup = () => { stopMedia(); keepAwake(false); document.removeEventListener("visibilitychange", onVis); clearInterval(timerH); };
 
   // Lettura frase per frase: Chrome interrompe le letture troppo lunghe.
   // Le voci online (Google, Natural) senza rete falliscono: in quel caso si ripete con una voce locale.
+  // Chrome a volte scarta una lettura avviata subito dopo cancel(): si lascia un intervallo, si "risveglia" la sintesi
+  // e, se la lettura non parte entro 1,5 s, la si riprova una volta.
   let localOnly = !navigator.onLine;
-  const speakOne = (text) => new Promise((res) => {
+  const speakOne = (text, g, retried) => new Promise((res) => {
     if (!tts || !text) return res();
-    const u = new SpeechSynthesisUtterance(text);
-    u.lang = "it-IT"; u.rate = P.rate;
-    const voice = pickVoice(P, localOnly); if (voice) u.voice = voice;
-    let done = false; const fin = () => { if (!done) { done = true; res(); } };
-    u.onend = fin;
-    u.onerror = (e) => {
-      if (done || !voice || voice.localService || localOnly || ["interrupted", "canceled"].includes(e.error)) return fin();
-      done = true; localOnly = true; speakOne(text).then(res);
-    };
-    setTimeout(fin, 3000 + (text.length * 120) / P.rate); // se il browser non segnala la fine
-    tts.speak(u);
+    setTimeout(() => {
+      if (g !== gen) return res();
+      const u = new SpeechSynthesisUtterance(text);
+      u.lang = "it-IT"; u.rate = P.rate;
+      const voice = pickVoice(P, localOnly); if (voice) u.voice = voice;
+      let done = false, started = false; const fin = () => { if (!done) { done = true; res(); } };
+      u.onstart = () => { started = true; };
+      u.onend = fin;
+      u.onerror = (e) => {
+        if (done || !voice || voice.localService || localOnly || ["interrupted", "canceled"].includes(e.error)) return fin();
+        done = true; localOnly = true; speakOne(text, g, retried).then(res);
+      };
+      setTimeout(() => {
+        if (started || done || retried || g !== gen) return;
+        done = true; try { tts.cancel(); lastCancel = Date.now(); } catch {}
+        speakOne(text, g, true).then(res);
+      }, 1500);
+      setTimeout(fin, 3000 + (text.length * 120) / P.rate); // se il browser non segnala la fine
+      try { tts.resume(); tts.speak(u); } catch { fin(); }
+    }, Math.max(0, 250 - (Date.now() - lastCancel)));
   });
-  const say = async (parts, g) => { for (const p of parts) { if (g !== gen) return; await speakOne(p); } };
+  const say = async (parts, g) => { for (const p of parts) { if (g !== gen) return; await speakOne(p, g); } };
 
   const disableMic = (kind) => {
     micOff = true;
@@ -1077,9 +1278,98 @@ function voiceQuiz(st) {
     r.onend = () => { if (rec === r) rec = null; res({ alts, err }); };
     try { r.start(); if (g === gen) status("🎙️ Ti ascolto…", "listen"); } catch { rec = null; res({ err: "start" }); }
   });
+  // Suono breve quando il microfono si apre: una volta per lettura (non quando si riapre dopo un silenzio),
+  // di nuovo dopo un «non ho capito». Il microfono parte dopo il suono, così non lo sente.
+  let cued = -1;
+  const cue = async (g) => { if (cued === g || micOff || micQ) return g === gen; cued = g; beep(); await wait(250); return g === gen; };
+  // Avvisi della risposta a parole: una volta per sessione, sotto la barra di stato.
+  st.notes ??= new Set();
+  const wordNotice = (msg) => {
+    if (st.notes.has(msg)) return; st.notes.add(msg); toast(msg);
+    micNote = [micNote, msg].filter(Boolean).join(" ");
+    if ($("#vnote")) $("#vnote").innerHTML = `<p class="vnote">${esc(micNote)}</p>`;
+  };
+  const heard = (t) => { const el = $("#vheard"); if (el) el.textContent = t ? `🗣️ «${t}»` : ""; };
+  const doneBtn = (on) => { const b = $("#vdone"); if (b) b.hidden = !on; };
+  // Una risposta a parole: ascolto continuo con il testo a schermo; finisce dopo ~1,8 s di silenzio o con «✓ Ho risposto».
+  const listenLong = (g) => new Promise((res) => {
+    if (micOff || micQ || g !== gen) return res({ off: true });
+    const r = new SpeechRec(); rec = r;
+    r.lang = "it-IT"; r.interimResults = true; r.continuous = true; r.maxAlternatives = 1;
+    let fin = "", interim = "", err = null, silence = null;
+    const text = () => `${fin} ${interim}`.replace(/\s+/g, " ").trim();
+    r.onresult = (e) => {
+      fin = ""; interim = "";
+      for (const x of e.results) { if (x.isFinal) fin += " " + x[0].transcript; else interim += " " + x[0].transcript; }
+      if (g === gen) heard(text());
+      clearTimeout(silence); silence = setTimeout(() => { try { r.stop(); } catch {} }, 1800);
+    };
+    r.onerror = (e) => { err = e.error; };
+    r.onend = () => { clearTimeout(silence); if (rec === r) rec = null; if (g === gen) doneBtn(false); res({ text: text(), err }); };
+    try { r.start(); if (g === gen) { status("🎙️ Ti ascolto… parla pure", "listen"); heard(""); doneBtn(true); } } catch { rec = null; res({ err: "start" }); }
+  });
+  // Dalla frase alla risposta: prima il confronto locale, poi (se serve e si può) Gemini.
+  // {answer, comment} | {retry} | {number, msg}
+  async function resolveWords(text, g) {
+    const loc = matchAnswer(text, v.options);
+    if (loc.sure && (words === "lettura" || loc.score >= 0.8)) return { answer: loc.i };
+    const local = () => (loc.sure ? { answer: loc.i } : { number: true });
+    if (!S.token) { wordNotice("Accedi con il PIN per la verifica completa delle risposte a parole."); return local(); }
+    if (st.acOff || !navigator.onLine) return local();
+    status("⏳ Sto controllando…");
+    try {
+      const r = await answerCheck(q.id, text, words);
+      if (g !== gen) return {};
+      const i = r.choice > 0 ? v.order.indexOf(r.choice - 1) : -1;
+      if (i < 0) return ++zeroTries >= 2 ? { number: true, msg: "Dimmi il numero oppure tocca la risposta." } : { retry: true };
+      return { answer: i, comment: words === "parole" && !exam ? String(r.comment || "") : "" };
+    } catch (e) {
+      if (g !== gen) return {};
+      if (/sessione_non_valida|cambia_pin_prima/.test(e.message)) {
+        setToken(null); wordNotice(ERRORS.sessione_non_valida + " Intanto continuo con il riconoscimento del telefono.");
+      } else { st.acOff = true; wordNotice("Verifica avanzata non disponibile ora: continuo con il riconoscimento del telefono."); }
+      return local();
+    }
+  }
+  async function wordsLoop(g) {
+    const from = Date.now();
+    while (g === gen && !paused) {
+      if (!(await cue(g))) return;
+      const r = await listenLong(g);
+      if (g !== gen) return;
+      if (r.off) { status("Tocca la risposta sullo schermo"); return; }
+      if (r.err === "not-allowed" || r.err === "service-not-allowed") { disableMic("perm"); status("Tocca la risposta sullo schermo"); return; }
+      if (r.err === "network") { disableMic("net"); status("Tocca la risposta sullo schermo"); return; }
+      if (r.err === "aborted") return;
+      const text = r.text;
+      if (!text) { // silenzio: si riapre il microfono senza dire nulla, fino a un minuto
+        if (Date.now() - from < SILENCE_MS && (!r.err || r.err === "no-speech")) continue;
+        micQ = true; status("Tocca la risposta sullo schermo"); await say(["Tocca la risposta sullo schermo."], g); return;
+      }
+      const cmd = wholeCommand(text);
+      if (cmd) return handle(cmd);
+      const num = pureNumber(text, v.options.length);
+      if (num != null) return answer(num, { heard: text });
+      const res = await resolveWords(text, g);
+      if (g !== gen) return;
+      if (res.answer != null) return answer(res.answer, { heard: text, comment: res.comment });
+      if (res.retry) {
+        status("Non ho capito"); await say(["Non ho capito quale risposta intendi. Riprova."], g); cued = -1;
+        if (g !== gen) return; await wait(300); continue;
+      }
+      // non sicuro: per questa domanda si risponde con il numero
+      numQ = true; fails = 0; status("Dimmi il numero");
+      await say([res.msg || "Non sono sicuro di quale risposta intendi. Dimmi il numero della risposta."], g); cued = -1;
+      if (g !== gen) return; await wait(300);
+      return listenLoop(g);
+    }
+  }
   // Ascolta finché non arriva qualcosa di utile per la fase corrente.
   async function listenLoop(g) {
+    if (words && phase === "answer" && !numQ) return wordsLoop(g);
+    const from = Date.now();
     while (g === gen && !paused) {
+      if (!(await cue(g))) return;
       const r = await listen(g);
       if (g !== gen) return;
       if (r.off) { status(phase === "answer" ? "Tocca la risposta sullo schermo" : "Tocca Avanti ▶ per continuare"); return; }
@@ -1089,13 +1379,18 @@ function voiceQuiz(st) {
       const opts = phase === "answer" ? v.options : last.v.options;
       const hit = (r.alts || []).map((a) => parseVoice(a, opts, phase)).find(Boolean);
       if (hit) return handle(hit);
+      // silenzio (anche solo per pensare): non è un errore, si riapre il microfono senza dire nulla, fino a un minuto
+      if (!r.alts?.length && (!r.err || r.err === "no-speech")) {
+        if (Date.now() - from < SILENCE_MS) continue;
+        status(phase === "answer" ? "Tocca la risposta sullo schermo" : "Tocca Avanti ▶ per continuare"); return;
+      }
       if (phase === "confirm") { // in attesa di «avanti»: niente rimproveri, si riascolta qualche volta
         if (++confirmTries >= 3) { status("Tocca Avanti ▶ per continuare"); return; }
         continue;
       }
       if (++fails >= 2) { micQ = true; status("Tocca la risposta sullo schermo"); await say(["Tocca la risposta sullo schermo."], g); return; }
       status("Non ho capito");
-      await say(["Non ho capito, dimmi il numero della risposta."], g);
+      await say(["Non ho capito, dimmi il numero della risposta."], g); cued = -1;
       if (g !== gen) return; await wait(300);
     }
   }
@@ -1119,6 +1414,8 @@ function voiceQuiz(st) {
       ${qHeader(cur.q)}
       <div class="question">${esc(cur.q.question)}</div>
       ${reviewLine(st, cur.q)}
+      ${words ? `<div class="vheard" id="vheard">${phase === "confirm" && last.heard ? esc(`🗣️ «${last.heard}»`) : ""}</div>
+      <button class="btn secondary block" id="vdone" hidden style="margin-bottom:12px">✓ Ho risposto</button>` : ""}
       <div class="opts">${cur.v.options.map((o, i) => `<button class="opt" data-i="${i}" ${phase !== "answer" ? "disabled" : ""}><span class="k">${i + 1}</span><span>${esc(o)}</span></button>`).join("")}</div>
       <div id="fb"></div>
       ${phase === "confirm" ? `<button class="btn block big-btn" id="vnext" style="margin-top:14px">${st.i < n ? "Avanti ▶" : exam ? "Vedi il risultato ▶" : "Vedi il riepilogo ▶"}</button>` : ""}
@@ -1137,39 +1434,46 @@ function voiceQuiz(st) {
       stopMedia(); S.inProgress = false; back();
     };
     if ($("#vnext")) $("#vnext").onclick = next;
+    if ($("#vdone")) $("#vdone").onclick = () => { try { rec?.stop(); } catch {} };
     if (phase === "confirm") showFeedback();
   }
   function showQuestion() {
     if (st.i >= st.list.length) return finish(false);
-    q = st.list[st.i]; v = shuffledView(q); phase = "answer"; fails = 0; micQ = false;
+    q = st.list[st.i]; v = shuffledView(q); phase = "answer"; fails = 0; micQ = false; numQ = false; zeroTries = 0;
     render(); scrollTo(0, 0); readQuestion();
   }
   function readQuestion() {
     stopMedia(); const g = gen; if (paused) return;
+    keepAwake(true);
     const parts = [`Domanda ${st.i + 1}.`, q.question];
     if (P.readOpts) v.options.forEach((o, i) => parts.push(`Risposta ${NUM_WORDS[i]}: ${o}.`));
     status(tts ? "🔊 Lettura…" : "");
     // il microfono parte solo dopo la fine della lettura (+300 ms), così non sente la voce del telefono
     say(parts, g).then(() => g === gen && wait(300)).then(() => g === gen && listenLoop(g));
   }
-  function answer(i) {
+  // said: risposta data a parole ({heard: testo riconosciuto, comment: commento di Gemini})
+  function answer(i, said) {
     if (phase !== "answer") return;
     stopMedia(); paused = false; // toccare una risposta in pausa fa ripartire
     const ok = i != null && i === v.answer;
     if (ok) st.ok++;
     st.answers.push({ q, chosen: i == null ? null : v.order[i], ok });
     record(q, ok, st.mode);
-    last = { q, v, i, ok }; st.i++; phase = "confirm"; confirmTries = 0;
+    last = { q, v, i, ok, heard: said?.heard || "", comment: said?.comment || "" }; st.i++; phase = "confirm"; confirmTries = 0;
     render();
     readFeedback();
   }
   function feedbackText() {
-    const { q: lq, v: lv, i, ok } = last;
-    if (exam) return { title: i == null ? "Domanda saltata." : "Risposta registrata.", speak: [i == null ? "Domanda saltata." : "Risposta registrata."] };
+    const { q: lq, v: lv, i, ok, heard: h, comment: c } = last;
+    // risposta a parole: prima quale risposta è stata riconosciuta
+    const chose = h && i != null ? `Hai scelto la ${NUM_WORDS[i]}: ${shortOpt(lv.options[i])}.` : "";
+    if (exam) { const t = i == null ? "Domanda saltata." : chose || "Risposta registrata."; return { title: t, speak: [t] }; }
     // giusta, sbagliata o saltata: sempre esito, poi risposta esatta, poi (se c'è e se attivo) la spiegazione
     const esito = ok ? "Esatto!" : i == null ? "Domanda saltata." : "Sbagliato.";
     const right = `La risposta esatta è la numero ${NUM_WORDS[lv.answer]}: ${lv.options[lv.answer]}.`;
-    return { title: `${ok ? "✅" : i == null ? "⏭" : "❌"} ${esito} ${right}`, speak: [esito, right, ...(P.readExpl && lq.explanation ? [lq.explanation] : [])] };
+    const expl = P.readExpl && lq.explanation ? [lq.explanation] : [];
+    return { title: `${chose ? chose + " " : ""}${ok ? "✅" : i == null ? "⏭" : "❌"} ${esito} ${right}`, comment: c,
+      speak: (ok ? [chose, esito, c, right, ...expl] : [chose, esito, right, ...expl, c]).filter(Boolean) };
   }
   function showFeedback() {
     const { q: lq, v: lv, i, ok } = last, f = feedbackText();
@@ -1179,20 +1483,21 @@ function voiceQuiz(st) {
       if (bi === lv.answer) b.classList.add("right"); else if (bi === i) b.classList.add("wrong");
     });
     $("#fb").innerHTML = exam ? `<div class="explain"><div class="verdict" style="color:var(--text)">${esc(f.title)}</div></div>`
-      : `<div class="explain ${ok ? "" : "ko"}"><div class="verdict">${esc(f.title)}</div>${esc(lq.explanation)}<div class="src">📖 ${esc(lq.source)}</div></div>`;
+      : `<div class="explain ${ok ? "" : "ko"}"><div class="verdict">${esc(f.title)}</div>${f.comment ? `<p class="vcomment">💬 ${esc(f.comment)}</p>` : ""}${esc(lq.explanation)}<div class="src">📖 ${esc(lq.source)}</div></div>`;
   }
   function readFeedback() {
     stopMedia(); const g = gen; if (paused) return;
+    keepAwake(true);
     status(tts ? "🔊 Lettura…" : "");
     say(feedbackText().speak, g).then(() => g === gen && wait(300)).then(() => g === gen && listenLoop(g));
   }
   function next() { if (phase !== "confirm") return; stopMedia(); showQuestion(); }
   function pause() {
-    paused = true; stopMedia(); status("⏸ In pausa");
+    paused = true; stopMedia(); keepAwake(false); status("⏸ In pausa");
     if ($("#vpause")) $("#vpause").textContent = "▶ Riprendi";
   }
   function resume() {
-    paused = false; if ($("#vpause")) $("#vpause").textContent = "⏸ Pausa";
+    paused = false; keepAwake(true); if ($("#vpause")) $("#vpause").textContent = "⏸ Pausa";
     if (phase === "answer") readQuestion();
     else { stopMedia(); const g = gen; confirmTries = 0; listenLoop(g); if (micOff) status("Tocca Avanti ▶ per continuare"); }
   }

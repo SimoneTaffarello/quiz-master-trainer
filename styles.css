@@ -159,3 +159,9 @@ details>summary{cursor:pointer;font-weight:600;color:var(--muted);margin:18px 0 
 .trend-col:nth-child(even) .trend-bar>i{background:var(--text)}
 .trend-v{font-size:.78rem;font-weight:700;margin-top:3px}
 .trend-f{font-size:.72rem;color:var(--muted)}
+/* v1.7.0: allenati oggi, quiz a voce con risposta a parole */
+.today-btn{background:#fff;color:var(--red);border:2px solid var(--red);font-size:1.2rem;min-height:60px}
+.today-sub{text-align:center;margin:6px 0 14px}
+.vheard{font-style:italic;color:var(--muted);margin:-4px 0 12px;overflow-wrap:anywhere}
+.vheard:empty{display:none}
+.vcomment{margin:4px 0 8px;font-style:italic}
